@@ -165,6 +165,8 @@ case "$cmd" in
     ;;
 
   verify-all)
+    BUN_BIN="$(command -v bun 2>/dev/null || echo "$HOME/.bun/bin/bun")"
+    [ -x "$BUN_BIN" ] || { echo "bun not found in PATH or ~/.bun/bin/bun" >&2; exit 1; }
     BIN="$(pick_bin_dir)"
     ROOT="/tmp/td4-verify-all"
     rm -rf "$ROOT"
@@ -173,11 +175,11 @@ case "$cmd" in
     DPID=$!
     wait_sock "$ROOT/run/control.sock"
     QR_URL="$("$BIN/twindesk" --root "$ROOT" qr | grep -oE 'twindesk://pair\?[^ ]+')"
-    node "$SCRIPT_DIR/scripts/sim-phone.mjs" "$QR_URL" "$BIN/twindesk" "$ROOT"
+    "$BUN_BIN" "$SCRIPT_DIR/scripts/sim-phone.ts" "$QR_URL" "$BIN/twindesk" "$ROOT"
     "$BIN/twindesk-bridge" --root "$ROOT" --v3-root "$V3_ROOT" --bind 127.0.0.1:47888 >/dev/null 2>&1 &
     BPID=$!
     for _ in $(seq 1 30); do curl -sf http://127.0.0.1:47888/__td4__/parity >/dev/null && break; sleep 0.1; done
-    node "$SCRIPT_DIR/scripts/verify-ui.mjs" http://127.0.0.1:47888/linux/app.html
+    "$BUN_BIN" "$SCRIPT_DIR/scripts/verify-ui.ts" http://127.0.0.1:47888/linux/app.html
     "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null
     kill "$BPID" 2>/dev/null || true
     wait "$DPID" 2>/dev/null || true

@@ -316,6 +316,7 @@ fn build_v3_state(
             "transport": if phone_live.is_some() { "v1-wss" } else { "quic-v2" },
             "pair": pair_banner,
         },
+        "pairing": pair_banner,
         "pair": pair_banner,
         "paired": active_peer.map(|p| json!({
             "macId": p.device_id,
@@ -429,14 +430,33 @@ fn build_v3_state(
         "startup": false,
         "setup": { "missing": [], "show": false },
         "phone": status.phone.as_ref().map(|ph| json!({
-            "id": ph.id,
-            "name": ph.name,
-            "os": ph.os,
-            "model": ph.model,
-            "maker": ph.maker,
-            "battery": ph.battery,
-            "charging": ph.charging,
-            "connected": ph.connected,
+            "nearby": [{
+                "id": ph.id,
+                "name": ph.name,
+                "os": ph.os,
+                "connected": ph.connected,
+            }],
+            "connected": if ph.connected {
+                json!({
+                    "id": ph.id,
+                    "name": ph.name,
+                    "os": ph.os,
+                    "rttMs": 2,
+                })
+            } else {
+                Value::Null
+            },
+            "connecting": Value::Null,
+            "held": false,
+            "assets": 0,
+            "info": {
+                "model": ph.model,
+                "maker": ph.maker,
+                "battery": ph.battery,
+                "charging": ph.charging,
+                "colors": ["#0a84ff"],
+            },
+            "settings": {},
         })),
         "adbQr": null,
         "peerCtl": null,
