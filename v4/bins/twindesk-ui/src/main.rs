@@ -11,10 +11,10 @@ mod font;
 mod tray;
 
 use std::env;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 use twindesk_core::ipc::{
     DaemonStatus, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame, encode_frame,
 };
@@ -74,34 +74,47 @@ fn hit_test_button(px: f64, py: f64) -> Option<UiAction> {
         .map(|b| b.action)
 }
 
-async fn send_ipc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
+fn send_ipc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
     let mut stream = UnixStream::connect(sock)
-        .await
         .map_err(|e| format!("IPC connect {}: {e}", sock.display()))?;
     let frame = encode_frame(req).map_err(|e| e.to_string())?;
-    stream.write_all(&frame).await.map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())?;
+    stream.write_all(&frame).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())?;
 
     let mut len_buf = [0u8; 4];
     stream
         .read_exact(&mut len_buf)
-        .await
         .map_err(|e| e.to_string())?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len > MAX_IPC_FRAME {
         return Err("IPC response too large".into());
     }
     let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).await.map_err(|e| e.to_string())?;
+    stream.read_exact(&mut body).map_err(|e| e.to_string())?;
     decode_frame(&body).map_err(|e| e.to_string())
 }
 
-async fn fetch_status(sock: &Path) -> Result<DaemonStatus, String> {
-    match send_ipc(sock, &IpcRequest::GetStatus).await? {
+fn fetch_status(sock: &Path) -> Result<DaemonStatus, String> {
+    match send_ipc(sock, &IpcRequest::GetStatus)? {
         IpcResponse::Status(s) => Ok(s),
         IpcResponse::Error(e) => Err(e),
         other => Err(format!("unexpected IPC reply: {other:?}")),
     }
+}
+
+fn wrap_two_lines(s: &str, max_chars: usize) -> (String, String) {
+    if s.len() <= max_chars {
+        return (s.to_string(), String::new());
+    }
+    let cut = s[..max_chars].rfind(' ').unwrap_or(max_chars);
+    let first = s[..cut].trim().to_string();
+    let rest = s[cut..].trim();
+    let second = if rest.len() > max_chars {
+        format!("{}..", &rest[..max_chars.saturating_sub(2)])
+    } else {
+        rest.to_string()
+    };
+    (first, second)
 }
 
 /// Renders a readable dark Catppuccin Mocha ARGB8888 dashboard directly into a byte buffer.
@@ -169,16 +182,15 @@ fn render_status_argb(status: &DaemonStatus, hovered: Option<UiAction>, w: u32, 
         if status.media_running { GREEN } else { PEACH },
     );
 
-    // Card 3: Native Stack
+    // Card 3: Native Stack (wrapped cleanly within card padding)
     fill_rect(&mut buf, 18, 208, w - 36, 68, CARD);
-    let stack = &status.stack_summary;
-    let split = stack.len().min(42);
-    font::draw_text(&mut buf, w, h, 30, 220, 2, &stack[..split], SUBTEXT);
-    if stack.len() > split {
-        font::draw_text(&mut buf, w, h, 30, 244, 2, &stack[split..], SUBTEXT);
+    let (s1, s2) = wrap_two_lines(&status.stack_summary, 40);
+    font::draw_text(&mut buf, w, h, 30, 220, 2, &s1, SUBTEXT);
+    if !s2.is_empty() {
+        font::draw_text(&mut buf, w, h, 30, 244, 2, &s2, SUBTEXT);
     }
 
-    // Bottom interactive buttons
+    // Bottom interactive buttons (horizontally centered labels)
     for btn in BUTTONS {
         let color = if hovered == Some(btn.action) {
             BTN_HOVER
@@ -197,7 +209,9 @@ fn render_status_argb(status: &DaemonStatus, hovered: Option<UiAction>, w: u32, 
             }
             UiAction::Close => "CLOSE [Q]",
         };
-        font::draw_text(&mut buf, w, h, btn.x + 10, btn.y + 10, 2, label, TEXT);
+        let label_w = (label.len() as u32) * 12;
+        let tx = btn.x + btn.w.saturating_sub(label_w) / 2;
+        font::draw_text(&mut buf, w, h, tx, btn.y + 10, 2, label, TEXT);
     }
 
     buf
@@ -451,7 +465,6 @@ mod wayland_window {
         sock: &Path,
         mut status: DaemonStatus,
         auto_close_after_configure: bool,
-        rt: &tokio::runtime::Handle,
     ) -> Result<usize, String> {
         let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {e}"))?;
         let mut queue = conn.new_event_queue::<UiState>();
@@ -518,7 +531,7 @@ mod wayland_window {
                         break;
                     }
                     UiAction::Refresh => {
-                        if let Ok(next) = rt.block_on(fetch_status(sock)) {
+                        if let Ok(next) = fetch_status(sock) {
                             status = next;
                             state.needs_redraw = true;
                         }
@@ -529,8 +542,8 @@ mod wayland_window {
                         } else {
                             IpcRequest::StartMedia { target_fps: 60 }
                         };
-                        let _ = rt.block_on(send_ipc(sock, &req));
-                        if let Ok(next) = rt.block_on(fetch_status(sock)) {
+                        let _ = send_ipc(sock, &req);
+                        if let Ok(next) = fetch_status(sock) {
                             status = next;
                             state.needs_redraw = true;
                         }
@@ -549,8 +562,7 @@ mod wayland_window {
     }
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     twindesk_os::harden_process();
 
     let mut args = env::args().skip(1);
@@ -571,7 +583,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => AppPaths::resolve(),
     };
     let sock = paths.control_socket();
-    let status = fetch_status(&sock).await?;
+    let status = fetch_status(&sock)?;
 
     #[cfg(target_os = "linux")]
     if tray_mode {
@@ -580,15 +592,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{} — {} peer(s), QUIC {}",
             status.device_name, status.peer_count, status.listen_addr
         );
-        tray::run_tray(title, tip, sock, once).await?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(tray::run_tray(title, tip, sock, once))?;
         return Ok(());
     }
 
     #[cfg(target_os = "linux")]
     {
         let peer_count = status.peer_count;
-        let handle = tokio::runtime::Handle::current();
-        let bytes = wayland_window::open_native_window(&sock, status, once, &handle)?;
+        let bytes = wayland_window::open_native_window(&sock, status, once)?;
         if once {
             println!(
                 "twindesk-ui native Wayland frame committed ({WIN_W}x{WIN_H}, {bytes} bytes shm, text+buttons, peer_count={peer_count})"
