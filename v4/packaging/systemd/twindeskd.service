@@ -1,0 +1,19 @@
+[Unit]
+Description=TwinDesk v4 Core Daemon (zero-GC Rust)
+After=graphical-session.target network-online.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/twindeskd
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+MemoryDenyWriteExecute=yes
+MemoryMax=128M
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=graphical-session.target

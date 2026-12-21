@@ -1,0 +1,17 @@
+[package]
+name = "twindeskd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-GC headless TwinDesk v4 core daemon."
+
+[dependencies]
+postcard.workspace = true
+ring.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+twindesk-core.workspace = true
+twindesk-net.workspace = true
+twindesk-os.workspace = true
+twindesk-proto.workspace = true

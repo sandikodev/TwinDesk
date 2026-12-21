@@ -1,0 +1,16 @@
+[package]
+name = "twindesk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin CLI client speaking binary postcard IPC over 0600 Unix socket to twindeskd."
+
+[[bin]]
+name = "twindesk"
+path = "src/main.rs"
+
+[dependencies]
+postcard.workspace = true
+tokio.workspace = true
+twindesk-core.workspace = true
+twindesk-proto.workspace = true

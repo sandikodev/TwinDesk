@@ -1,0 +1,21 @@
+[package]
+name = "twindesk-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified QUIC v2 transport (quinn+rustls+ring), mTLS cert pinning, UDP discovery, and event-driven v1-compat lane."
+
+[dependencies]
+bytes.workspace = true
+postcard.workspace = true
+quinn.workspace = true
+rcgen.workspace = true
+ring.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+twindesk-proto.workspace = true
+zeroize.workspace = true

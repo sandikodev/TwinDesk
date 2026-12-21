@@ -1,0 +1,20 @@
+[package]
+name = "twindesk-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure wire schemas (v2 binary + v1-compat tdfast), SAS pairing math, KVM geometry, and Mesh pool logic."
+
+[features]
+default = ["std"]
+std = ["serde/std", "postcard/use-std"]
+
+[dependencies]
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+ring.workspace = true
+serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "twindesk-os"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OS-native platform adapter traits, Linux stack detection, and process/socket security hardening."
+
+[dependencies]
+libc.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+twindesk-proto.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
