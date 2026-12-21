@@ -13,7 +13,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +33,11 @@ pub const BACKED_METHODS: &[&str] = &[
     "connectAddress",
     "pair",
     "disconnect",
+    "qrPair",
+    "qrShare",
+    "wallpaper",
+    "phoneAssets",
+    "soundSpeakers",
     "copyText",
     "copyLiteral",
     "sendFiles",
@@ -222,9 +227,10 @@ fn build_v3_state(
             "transport": "quic-v2",
         },
         "paired": active_peer.map(|p| json!({
-            "id": p.device_id,
-            "name": p.name,
+            "macId": p.device_id,
+            "macName": p.name,
             "os": format!("{:?}", p.os).to_lowercase(),
+            "address": status.listen_addr,
         })),
         "guests": [],
         "peer": peer_json,
@@ -233,7 +239,7 @@ fn build_v3_state(
         "discovery": { "active": true, "mode": "udp-47801" },
         "addresses": [status.listen_addr],
         "stream": { "active": false, "watching": false, "remote": null },
-        "wake": { "on": false, "supported": false },
+        "wake": { "on": false, "supported": false, "peers": {}, "waking": null },
         "macInput": false,
         "input": "home",
         "kvmState": {
@@ -381,6 +387,29 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             Ok(v) => v,
             Err(e) => json!({ "error": e }),
         },
+        "qrPair" => match rpc(&st.sock, &IpcRequest::GetStatus).await {
+            Ok(IpcResponse::Status(s)) => {
+                let (addr, port) = s
+                    .listen_addr
+                    .rsplit_once(':')
+                    .unwrap_or(("127.0.0.1", "47800"));
+                let nonce = &s.fingerprint[..s.fingerprint.len().min(16)];
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let url = format!(
+                    "twindesk://pair?id={}&n={}&a={}&p={}&k={}",
+                    s.device_id, s.device_name, addr, port, nonce
+                );
+                json!({ "url": url, "until": now_ms + 600_000 })
+            }
+            _ => json!({ "url": "", "why": "Starting…" }),
+        },
+        "qrShare" => json!({ "on": false, "until": 0 }),
+        "wallpaper" => Value::Null,
+        "phoneAssets" => json!({ "apk": false, "adb": false }),
+        "soundSpeakers" => json!({ "ok": true }),
         "refreshFound" => match rpc(&st.sock, &IpcRequest::ListDiscovered).await {
             Ok(IpcResponse::Discovered(list)) => {
                 push_state = true;
@@ -669,6 +698,7 @@ const SHIM_JS: &str = r#"// TwinDesk v4 Strangler-Fig Dev Shim (window.macshare 
     onPhoneLink: (fn) => listeners.phoneLink.push(fn),
     onHub: (fn) => listeners.hub.push(fn),
     onCamPreview: (fn) => listeners.camPreview.push(fn),
+    onSendPick: () => {},
     pathsOf: (files) => Array.from(files || []).map((f) => f && (f.path || f.name) || ''),
     padState: () => {},
   };
@@ -677,6 +707,7 @@ const SHIM_JS: &str = r#"// TwinDesk v4 Strangler-Fig Dev Shim (window.macshare 
     get(target, prop) {
       if (typeof prop !== 'string') return undefined;
       if (prop in target) return target[prop];
+      if (/^on[A-Z]/.test(prop)) return () => {};
       return (...args) => rpc(prop, args);
     },
   });
@@ -752,6 +783,17 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         return;
     }
 
+    if method == "GET" && path == "/favicon.ico" {
+        if let Some(icon) = safe_static_path(&st.v3_root, "/linux/assets/icon.png")
+            && let Ok(bytes) = fs::read(&icon)
+        {
+            let _ = write_http(&mut stream, "200 OK", "image/png", &bytes).await;
+            return;
+        }
+        let _ = write_http(&mut stream, "204 No Content", "text/plain", b"").await;
+        return;
+    }
+
     if method == "GET" && path == "/__td4__/shim.js" {
         let _ = write_http(
             &mut stream,
@@ -780,11 +822,14 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         if stream.write_all(sse_hdr.as_bytes()).await.is_err() {
             return;
         }
+        let mut last_sent = String::new();
         if let Ok(initial) = query_v3_state(&st).await {
-            let msg = format!("data: {initial}\n\n");
+            let s = initial.to_string();
+            let msg = format!("data: {s}\n\n");
             if stream.write_all(msg.as_bytes()).await.is_err() {
                 return;
             }
+            last_sent = s;
         }
         let mut rx = st.events_tx.subscribe();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
@@ -792,13 +837,20 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             tokio::select! {
                 ev = rx.recv() => {
                     let Ok(payload) = ev else { break };
-                    let msg = format!("data: {payload}\n\n");
-                    if stream.write_all(msg.as_bytes()).await.is_err() { break; }
+                    if payload != last_sent {
+                        let msg = format!("data: {payload}\n\n");
+                        if stream.write_all(msg.as_bytes()).await.is_err() { break; }
+                        last_sent = payload;
+                    }
                 }
                 _ = tick.tick() => {
                     if let Ok(v) = query_v3_state(&st).await {
-                        let msg = format!("data: {v}\n\n");
-                        if stream.write_all(msg.as_bytes()).await.is_err() { break; }
+                        let s = v.to_string();
+                        if s != last_sent {
+                            let msg = format!("data: {s}\n\n");
+                            if stream.write_all(msg.as_bytes()).await.is_err() { break; }
+                            last_sent = s;
+                        }
                     }
                 }
             }
@@ -963,6 +1015,7 @@ mod tests {
         }
         assert_eq!(v["session"]["type"], "wayland");
         assert_eq!(v["setup"]["show"], false);
+        assert!(v["wake"]["peers"].is_object());
     }
 
     #[test]
