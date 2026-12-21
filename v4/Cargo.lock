@@ -1209,6 +1209,7 @@ dependencies = [
  "twindesk-os",
  "wayland-client",
  "wayland-protocols",
+ "zbus",
 ]
 
 [[package]]

@@ -11,24 +11,28 @@ Clean-slate, zero-GC Rust workspace for TwinDesk v4 — wire-compatible with Twi
 - `crates/twindesk-media` — Isolated media IPC contract & shared-memory ring layout (GPU/PipeWire/codec code stays strictly inside the `twindesk-media` worker process).
 - `bins/twindeskd` — Zero-GC headless core daemon (QUIC v2 transport, KVM/clipboard/file engine, `MediaSupervisor`).
 - `bins/twindesk-cli` (`twindesk`) — Binary IPC CLI client over `$XDG_RUNTIME_DIR/twindesk/control.sock`.
-- `bins/twindesk-ui` — On-demand native Wayland `xdg_shell` + `wl_shm` status window (zero Electron/WebKitGTK, 0 MiB RSS when closed).
+- `bins/twindesk-ui` — On-demand native Wayland `xdg_shell` + `wl_shm` dashboard (embedded 5×7 bitmap text, interactive pointer/keyboard buttons) + `--tray` native Freedesktop `StatusNotifierItem` over `zbus` (zero Electron/WebKitGTK, 0 MiB RSS when closed).
 - `bins/twindesk-sysd` — Tiny Polkit-gated D-Bus helper (`org.twindesk.System1`) for `/dev/uinput` FD-passing without `/bin/sh`.
 - `bins/twindesk-media` — Sandboxed fault-isolated media worker (`PR_SET_DUMPABLE=0` + `PR_SET_NO_NEW_PRIVS=1`, zero TLS/QUIC keys).
+
+See [`BENCHMARK.md`](./BENCHMARK.md) for measured v3-vs-v4 benchmarks and [`RFC-UPSTREAM.md`](./RFC-UPSTREAM.md) for the incremental upstream adoption proposal.
 
 ## Quick Start
 
 ```bash
-cargo test --workspace
+cargo test --workspace --locked
 cargo clippy --workspace --all-targets -- -D warnings
-cargo build --bins
+cargo build --release --locked --bins
 
-# Run daemon in an isolated temp root
+# Run daemon in an isolated temp root (add --inject-input for live /dev/uinput KVM)
 cargo run -p twindeskd -- --root /tmp/td4 --bind 127.0.0.1:0
 # In another shell:
 cargo run -p twindesk-cli -- --root /tmp/td4 status
+cargo run -p twindesk-cli -- --root /tmp/td4 discover
 cargo run -p twindesk-cli -- --root /tmp/td4 displays
 cargo run -p twindesk-cli -- --root /tmp/td4 evdev
 cargo run -p twindesk-cli -- --root /tmp/td4 media-start 60
 cargo run -p twindesk-ui -- --root /tmp/td4 --once
+cargo run -p twindesk-ui -- --root /tmp/td4 --tray --once
 cargo run -p twindesk-cli -- --root /tmp/td4 shutdown
 ```

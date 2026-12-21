@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use twindesk_proto::kvm::KvmPhase;
+pub use twindesk_proto::kvm::KvmPhase;
 
 use crate::config::SessionMode;
 use crate::peer_manager::ConnectedPeer;
@@ -38,10 +38,22 @@ pub struct EvdevInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredPeer {
+    pub device_id: String,
+    pub name: String,
+    pub addr: String,
+    pub fp: String,
+    pub os: String,
+    pub quic_v2: bool,
+    pub age_secs: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
     ListPeers,
+    ListDiscovered,
     ListDisplays,
     ListEvdev,
     StartMedia {
@@ -105,6 +117,7 @@ pub enum IpcResponse {
     Pong,
     Status(DaemonStatus),
     Peers(Vec<ConnectedPeer>),
+    Discovered(Vec<DiscoveredPeer>),
     Displays(Vec<DisplayRect>),
     EvdevDevices {
         devices: Vec<EvdevInfo>,

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -13,19 +13,20 @@ use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{UdpSocket, UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{info, warn};
 use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
 use twindesk_core::ipc::{
-    DaemonStatus, DisplayRect, EvdevInfo, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame,
-    encode_frame,
+    DaemonStatus, DiscoveredPeer, DisplayRect, EvdevInfo, IpcRequest, IpcResponse, MAX_IPC_FRAME,
+    decode_frame, encode_frame,
 };
 use twindesk_core::peer_manager::{ConnectedPeer, PeerManager};
 use twindesk_core::xdg::AppPaths;
 use twindesk_media::{MediaCommand, MediaEvent, VideoCodec};
+use twindesk_net::discovery::{Beacon, decode_beacon, send_beacon};
 use twindesk_net::identity::NodeIdentity;
 use twindesk_net::quic::{
     Connection, Endpoint, Incoming, RecvStream, SendStream, bind_endpoint, dial_pinned,
@@ -202,8 +203,11 @@ struct DaemonState {
     stack_summary: String,
     peers: RwLock<PeerManager>,
     links: RwLock<HashMap<String, ActivePeerLink>>,
+    discovered: RwLock<HashMap<String, (Beacon, IpAddr, Instant)>>,
     clipboard: RwLock<ClipboardEngine>,
     media: Mutex<MediaSupervisor>,
+    #[cfg(target_os = "linux")]
+    uinput: Option<std::sync::Mutex<twindesk_os::linux_uinput::UinputBackend>>,
     next_transfer_id: AtomicU64,
     next_clip_seq: AtomicU64,
     next_kvm_seq: AtomicU64,
@@ -228,22 +232,39 @@ fn default_hostname() -> String {
         .unwrap_or_else(|| "TwinDesk-Host".into())
 }
 
-fn parse_args() -> (Option<PathBuf>, Option<SocketAddr>) {
+struct CliArgs {
+    root: Option<PathBuf>,
+    bind: Option<SocketAddr>,
+    discovery_port: Option<u16>,
+    inject_input: bool,
+}
+
+fn parse_args() -> CliArgs {
     let mut args = env::args().skip(1);
-    let mut root = None;
-    let mut bind = None;
+    let mut out = CliArgs {
+        root: None,
+        bind: None,
+        discovery_port: None,
+        inject_input: false,
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--root" => root = args.next().map(PathBuf::from),
+            "--root" => out.root = args.next().map(PathBuf::from),
             "--bind" => {
                 if let Some(s) = args.next() {
-                    bind = s.parse().ok();
+                    out.bind = s.parse().ok();
                 }
             }
+            "--discovery-port" => {
+                if let Some(s) = args.next() {
+                    out.discovery_port = s.parse().ok();
+                }
+            }
+            "--inject-input" => out.inject_input = true,
             _ => {}
         }
     }
-    (root, bind)
+    out
 }
 
 fn our_caps() -> Capabilities {
@@ -266,8 +287,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let (root_override, bind_override) = parse_args();
-    let paths = match root_override {
+    let cli = parse_args();
+    let paths = match cli.root {
         Some(dir) => AppPaths::from_root(&dir),
         None => AppPaths::resolve(),
     };
@@ -281,12 +302,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let identity = NodeIdentity::load_or_generate(&paths.identity_dir(), &config.device_name)?;
 
     let bind_addr: SocketAddr =
-        bind_override.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], config.listen_port)));
+        cli.bind.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], config.listen_port)));
     let endpoint = bind_endpoint(bind_addr, &identity)?;
     let listen_addr = endpoint.local_addr()?;
 
     let stack_summary = twindesk_os::detect_stack_summary().await;
     let peers = PeerManager::new(config.mode, config.edges.clone());
+
+    #[cfg(target_os = "linux")]
+    let uinput = if cli.inject_input {
+        match twindesk_os::linux_uinput::UinputBackend::open_direct() {
+            Ok(b) => {
+                info!("live kernel /dev/uinput injection enabled");
+                Some(std::sync::Mutex::new(b))
+            }
+            Err(e) => {
+                warn!(error = %e, "could not open /dev/uinput; running without live injection");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let discovery_port = cli.discovery_port.unwrap_or(twindesk_proto::DISCOVERY_PORT);
 
     let state = Arc::new(DaemonState {
         paths: paths.clone(),
@@ -297,8 +336,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stack_summary,
         peers: RwLock::new(peers),
         links: RwLock::new(HashMap::new()),
+        discovered: RwLock::new(HashMap::new()),
         clipboard: RwLock::new(ClipboardEngine::new()),
         media: Mutex::new(MediaSupervisor::new()),
+        #[cfg(target_os = "linux")]
+        uinput,
         next_transfer_id: AtomicU64::new(1),
         next_clip_seq: AtomicU64::new(1),
         next_kvm_seq: AtomicU64::new(1),
@@ -378,6 +420,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Offline-tolerant LAN UDP discovery loop (optional; port 0 disables).
+    let disc_state = Arc::clone(&state);
+    let mut disc_shutdown = shutdown_rx.clone();
+    let disc_task = tokio::spawn(async move {
+        if discovery_port == 0 {
+            return;
+        }
+        let Ok(sock) = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], discovery_port))).await
+        else {
+            info!(port = discovery_port, "UDP discovery port already in use; passive discovery skipped");
+            return;
+        };
+        let _ = sock.set_broadcast(true);
+        let beacon = Beacon {
+            v: 2,
+            id: disc_state.config.device_id.clone(),
+            name: disc_state.config.device_name.clone(),
+            port: disc_state.listen_addr.port(),
+            fp: disc_state.identity.fingerprint.clone(),
+            os: std::env::consts::OS.into(),
+            quic_v2: true,
+        };
+        let bcast = SocketAddr::from(([255, 255, 255, 255], discovery_port));
+        let mut tick = tokio::time::interval(Duration::from_secs(3));
+        let mut buf = [0u8; 2048];
+        loop {
+            tokio::select! {
+                _ = disc_shutdown.changed() => break,
+                _ = tick.tick() => {
+                    let _ = send_beacon(&sock, &beacon, bcast).await;
+                }
+                res = sock.recv_from(&mut buf) => {
+                    if let Ok((n, from)) = res
+                        && let Some(peer_beacon) = decode_beacon(&buf[..n])
+                        && peer_beacon.id != disc_state.config.device_id
+                    {
+                        disc_state
+                            .discovered
+                            .write()
+                            .await
+                            .insert(peer_beacon.id.clone(), (peer_beacon, from.ip(), Instant::now()));
+                    }
+                }
+            }
+        }
+    });
+
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             info!("received ctrl-c, shutting down");
@@ -390,6 +479,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     state.media.lock().await.stop().await;
     endpoint.close(0u32.into(), b"shutdown");
+    let _ = disc_task.await;
     let _ = quic_task.await;
     let _ = ipc_task.await;
     let _ = fs::remove_file(&sock_path);
@@ -427,6 +517,13 @@ fn spawn_peer_loops(
                 }
                 ControlMsg::KeyEvent { es, down, code } => {
                     st_ctrl.rx_kvm_keys.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref uinput) = st_ctrl.uinput
+                        && let Ok(mut guard) = uinput.lock()
+                    {
+                        use twindesk_os::traits::InputBackend;
+                        let _ = guard.inject_key(&code, down);
+                    }
                     info!(peer = %pid_ctrl, es, down, code = %code, "received KVM key event");
                 }
                 _ => {}
@@ -446,6 +543,14 @@ fn spawn_peer_loops(
             if let Datagram::Move { cx, cy, .. } = dg {
                 st_dg.rx_kvm_moves.fetch_add(1, Ordering::Relaxed);
                 st_dg.kvm_coalescer.add(cx, cy);
+                #[cfg(target_os = "linux")]
+                if let Some(ref uinput) = st_dg.uinput
+                    && let Some((dx, dy)) = st_dg.kvm_coalescer.drain()
+                    && let Ok(mut guard) = uinput.lock()
+                {
+                    use twindesk_os::traits::InputBackend;
+                    let _ = guard.inject_relative(dx, dy);
+                }
             }
         }
         let _ = pid_dg;
@@ -642,6 +747,25 @@ async fn handle_ipc_client(
             })
         }
         IpcRequest::ListPeers => IpcResponse::Peers(state.peers.read().await.peers()),
+        IpcRequest::ListDiscovered => {
+            let now = Instant::now();
+            let mut map = state.discovered.write().await;
+            map.retain(|_, (_, _, seen)| now.duration_since(*seen).as_secs() <= 30);
+            let mut list: Vec<DiscoveredPeer> = map
+                .values()
+                .map(|(b, ip, seen)| DiscoveredPeer {
+                    device_id: b.id.clone(),
+                    name: b.name.clone(),
+                    addr: SocketAddr::new(*ip, b.port).to_string(),
+                    fp: b.fp.clone(),
+                    os: b.os.clone(),
+                    quic_v2: b.quic_v2,
+                    age_secs: now.duration_since(*seen).as_secs(),
+                })
+                .collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            IpcResponse::Discovered(list)
+        }
         IpcRequest::ListDisplays => {
             #[cfg(target_os = "linux")]
             match tokio::task::spawn_blocking(|| {

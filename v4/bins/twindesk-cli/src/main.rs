@@ -29,7 +29,7 @@ async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn st
 }
 
 fn usage() -> &'static str {
-    "Usage: twindesk [--root <dir>] <ping|status|peers|displays|evdev|media-start [fps]|media-stop|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|notify <summary> <body>|shutdown>"
+    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|media-start [fps]|media-stop|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|notify <summary> <body>|shutdown>"
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -54,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("ping") => IpcRequest::Ping,
         Some("status") | None => IpcRequest::GetStatus,
         Some("peers") => IpcRequest::ListPeers,
+        Some("discover") => IpcRequest::ListDiscovered,
         Some("displays") => IpcRequest::ListDisplays,
         Some("evdev") => IpcRequest::ListEvdev,
         Some("media-start") => IpcRequest::StartMedia {
@@ -129,6 +130,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 for p in list {
                     println!("{} ({:?}, v{}) — {}", p.name, p.os, p.protocol, p.device_id);
+                }
+            }
+        }
+        IpcResponse::Discovered(list) => {
+            if list.is_empty() {
+                println!("No LAN peers discovered yet.");
+            } else {
+                for d in list {
+                    let fp_short = &d.fp[..d.fp.len().min(16)];
+                    println!(
+                        "{} ({}) @ {} fp={}.. [{}s ago]",
+                        d.name, d.os, d.addr, fp_short, d.age_secs
+                    );
                 }
             }
         }

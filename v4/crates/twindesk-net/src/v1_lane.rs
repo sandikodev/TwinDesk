@@ -137,5 +137,14 @@ mod tests {
         let (src, typ, seq, body) = guest.recv_packet().await.unwrap().unwrap();
         assert_eq!((src, typ, seq), (host_addr, PAD, 1));
         assert_eq!(decode_pad(&body), Some(pad));
+
+        // Simulate a v3/replay attacker resending exact seq=1 packet bytes from host_addr.
+        let mut replay_wire = [0u8; MAX_PACKET];
+        let host_keys = LaneKeys::derive(&key, Role::Host);
+        let n = host_keys
+            .seal_into(PAD, 1, &encode_pad(&pad), &mut replay_wire)
+            .unwrap();
+        host.sock.send_to(&replay_wire[..n], guest_addr).await.unwrap();
+        assert!(guest.recv_packet().await.unwrap().is_none());
     }
 }

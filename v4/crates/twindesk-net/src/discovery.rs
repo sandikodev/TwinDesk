@@ -39,6 +39,10 @@ mod libc_like {
     pub const EHOSTUNREACH: i32 = 65;
 }
 
+pub fn decode_beacon(payload: &[u8]) -> Option<Beacon> {
+    serde_json::from_slice(payload).ok()
+}
+
 pub async fn send_beacon(sock: &UdpSocket, beacon: &Beacon, target: SocketAddr) -> std::io::Result<()> {
     let payload = serde_json::to_vec(beacon)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -48,5 +52,33 @@ pub async fn send_beacon(sock: &UdpSocket, beacon: &Beacon, target: SocketAddr) 
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn udp_discovery_beacon_loopback_roundtrip() {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = rx.local_addr().unwrap();
+
+        let b = Beacon {
+            v: 2,
+            id: "node-alpha".into(),
+            name: "workstation".into(),
+            port: 47800,
+            fp: "a".repeat(64),
+            os: "linux".into(),
+            quic_v2: true,
+        };
+        send_beacon(&tx, &b, target).await.unwrap();
+
+        let mut buf = [0u8; 512];
+        let (n, _) = rx.recv_from(&mut buf).await.unwrap();
+        let decoded: Beacon = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(decoded, b);
     }
 }
