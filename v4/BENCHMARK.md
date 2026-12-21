@@ -27,9 +27,10 @@ cargo run --release -p twindesk-proto --example bench_aead
 
 | Dimension | TwinDesk v3.3.5 (Installed Host) | TwinDesk v4 (`exp/v4-rust-core`) |
 |---|---|---|
-| **Idle Daemon RSS** | ~330–450 MiB (Electron 44 + V8 + GPU + `fx2` Node process) | **`11.1–14.3 MiB`** (debug build, `quinn` + `ring` + `zbus`) |
-| **Active RSS (after 8 MiB QUIC transfer + clip + Wayland + D-Bus)** | ~600–850 MiB | **`17.6–18.4 MiB`** (debug build) |
-| **Installed Footprint** | `329.24 MiB` (`/opt/TwinDesk`, Electron 44) | Stripped LTO Rust binaries (see release sizes below) |
+| **Idle Daemon RSS** | ~330–450 MiB (Electron 44 + V8 + GPU + `fx2` Node process) | **`7.0 MiB`** (`7,124 kB`, release LTO; `11.1–14.3 MiB` debug) |
+| **Active RSS (after 8 MiB QUIC transfer + clip + KVM + Wayland + evdev + D-Bus)** | ~600–850 MiB | **`8.3–8.7 MiB`** (`8,464–8,860 kB`, peak `VmHWM: 8.85 MiB` release LTO) |
+| **Sandboxed Media Worker RSS** | In-process Chromium/WebRTC (~150–300+ MiB) | **`2.1 MiB`** (`2,104 kB`, 1 thread, `SIGKILL`-isolated from `twindeskd`) |
+| **Installed Footprint (All Binaries)** | `329.24 MiB` (`/opt/TwinDesk`, Electron 44) | **`8.5 MiB`** total across all 5 stripped LTO binaries (**38.7× smaller / −97.4%**) |
 | **Desktop Core Orchestration Copies** | **6×** (`linux`/`windows`/`mac` × `1:1`/`mesh`, `47,633 LOC`) | **1×** unified `PeerManager` (`Exclusive` = `max_peers: 1`, `Mesh` = `10`) |
 | **Linux CLI Subprocess Shell-Outs** | **25+ binaries** (`pkexec` 15×, `xrandr` 13×, `gdbus`, `python3`, `pactl`, `wl-paste`, `qdbus`, 20× `notify-send --wait`) | **0** (`zbus`, `wayland-client` `wl_output`/`zwlr_data_control_v1`, `x11rb`, pure-Rust `uinput`/`evdev`, `rcgen`) |
 | **Privileged Operations** | 15× `pkexec sh -c`, `/tmp/twindesk-fix-*` `setgid input` helper, 229 MiB root Electron (`nix/fullkvm.nix`) | Single `<2 MiB` static `twindesk-sysd` (`org.twindesk.System1` Polkit FD-passing, zero `/bin/sh`) |
@@ -39,9 +40,21 @@ cargo run --release -p twindesk-proto --example bench_aead
 | **Desktop UI Footprint** | Always-on Electron renderer + Chromium GPU process | On-demand native Wayland `twindesk-ui` (`xdg_shell` + `wl_shm`, **0 MiB RSS when closed**) |
 | **Media Fault Isolation** | In-process WebRTC/Electron crashes kill KVM & transfers | Sandboxed `twindesk-media` child (`PR_SET_DUMPABLE=0` + `PR_SET_NO_NEW_PRIVS=1`); verified `SIGKILL` survival in `twindeskd` |
 
-## 3. Phase 4 Live Host Verification (Arch Linux + SwayFX Wayland)
+## 3. Stripped LTO Release Binary Sizes (`cargo build --release --locked --bins`)
 
-- **Workspace Tests & Lint**: `15/15` `cargo test --workspace` passing (including `shared/test/inputlane-vectors.json` golden vectors, QUIC v2 4 MiB streaming SHA-256 transfer, `linux_portal` `ScreenCast` `persist_mode=2` restore token); `0` warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
+| Binary | Role | Stripped LTO Size |
+|---|---|---:|
+| `twindeskd` | Core zero-GC daemon (QUIC v2, TLS, KVM, clipboard, Wayland/X11/uinput/evdev, `MediaSupervisor`) | `5.1 MiB` |
+| `twindesk-sysd` | Polkit-gated D-Bus helper (`org.twindesk.System1`, `/dev/uinput` FD-passing, zero `/bin/sh`) | `1.9 MiB` |
+| `twindesk-ui` | On-demand native Wayland `xdg_shell` + `wl_shm` UI (0 MiB RSS when closed) | `722 KiB` |
+| `twindesk` | Thin binary IPC CLI over `0600` Unix socket | `539 KiB` |
+| `twindesk-media` | Sandboxed fault-isolated media worker (`PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`) | `315 KiB` |
+| **Total (5 binaries)** | **Complete native desktop stack** | **`8.5 MiB`** (vs `329.24 MiB` v3.3.5) |
+
+## 4. Phase 4 Live Host Verification (Arch Linux + SwayFX Wayland)
+
+- **Workspace Tests & Lint**: `15/15` `cargo test --workspace --locked` passing (including `shared/test/inputlane-vectors.json` golden vectors, QUIC v2 4 MiB streaming SHA-256 transfer, `linux_portal` `ScreenCast` `persist_mode=2` restore token); `0` warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
+- **Two-Node Release QUIC v2 E2E**: Mutual TLS pinned dial + `8 MiB` streaming SHA-256 file transfer completed in **`120 ms` (`66.7 MiB/s`)** + clipboard sync + KVM move/key datagrams, ending at **`8.3–8.7 MiB` `VmRSS`** (`7.0 MiB` idle).
 - **Native Wayland UI (`twindesk-ui --once`)**: Connected directly to SwayFX (`xdg_wm_base` + `wl_shm` via `memfd_create`), committed a live `520×280` (`582,400` B) ARGB8888 frame over binary `0600` Unix IPC without Electron, Chromium, or WebKitGTK.
-- **Process-Isolated Media Supervisor**: `twindesk media-start 60` spawned `twindesk-media` (`hw_accel=true`), `kill -9 <media_pid>` terminated the worker, and `twindeskd` (`VmRSS: 17.0 MiB` debug, 6 threads) continued serving IPC/QUIC uninterrupted, reported `media: stopped`, and respawned cleanly on the next `media-start`.
+- **Process-Isolated Media Supervisor**: `twindesk media-start 60` spawned `twindesk-media` (`VmRSS: 2.1 MiB`, `hw_accel=true`), `kill -9 <media_pid>` terminated the worker, and `twindeskd` continued serving IPC/QUIC uninterrupted, reported `media: stopped`, and respawned cleanly on the next `media-start`.
 - **Pure-Rust Linux Input Probe (`twindesk evdev`)**: Enumerated live `/dev/input/event*` keyboards & pointers via `EVIOCGNAME`/`EVIOCGBIT` ioctls with zero `evtest` or C helper subprocesses.
