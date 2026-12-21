@@ -1,0 +1,47 @@
+# Maintainer: sandikodev
+pkgname=twindesk-v4
+pkgver=4.0.0alpha1
+pkgrel=1
+pkgdesc="Zero-GC Rust core daemon and native desktop tools for TwinDesk (experimental v4)"
+arch=('x86_64' 'aarch64')
+url="https://github.com/sandikodev/TwinDesk"
+license=('GPL-3.0-only')
+depends=('gcc-libs' 'dbus' 'wayland')
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+  'pipewire: native Wayland screen capture, audio loopback, and virtual camera'
+  'xdg-desktop-portal: Wayland ScreenCast and InputCapture/RemoteDesktop portals'
+  'bluez: Bluetooth LE discovery and audio profiles'
+  'v4l2loopback-dkms: optional V4L2 /dev/video* virtual camera compatibility for Zoom/OBS'
+  'samba: optional SMB shared folders'
+)
+provides=('twindeskd')
+
+build() {
+  cd "$startdir/../.."
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked --bins
+}
+
+check() {
+  cd "$startdir/../.."
+  cargo test --workspace --locked
+}
+
+package() {
+  cd "$startdir/../.."
+
+  # FHS executables (strict 0755, root:root — never world-writable /opt)
+  install -Dm755 target/release/twindeskd "$pkgdir/usr/bin/twindeskd"
+  install -Dm755 target/release/twindesk "$pkgdir/usr/bin/twindesk"
+  install -Dm755 target/release/twindesk-sysd "$pkgdir/usr/libexec/twindesk/twindesk-sysd"
+  install -Dm755 target/release/twindesk-media "$pkgdir/usr/libexec/twindesk/twindesk-media"
+
+  # Declarative systemd units, Polkit policy, and udev rule (strict 0644)
+  install -Dm644 packaging/systemd/twindeskd.service "$pkgdir/usr/lib/systemd/user/twindeskd.service"
+  install -Dm644 packaging/systemd/twindesk-sysd.service "$pkgdir/usr/lib/systemd/system/twindesk-sysd.service"
+  install -Dm644 packaging/polkit/org.twindesk.system.policy "$pkgdir/usr/share/polkit-1/actions/org.twindesk.system.policy"
+  install -Dm644 packaging/udev/60-twindesk-uinput.rules "$pkgdir/usr/lib/udev/rules.d/60-twindesk-uinput.rules"
+  install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

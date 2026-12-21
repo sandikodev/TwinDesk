@@ -8,6 +8,8 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod linux_dbus;
 #[cfg(target_os = "linux")]
+pub mod linux_evdev;
+#[cfg(target_os = "linux")]
 pub mod linux_uinput;
 #[cfg(target_os = "linux")]
 pub mod linux_wayland;
@@ -20,6 +22,17 @@ pub mod stub;
 pub fn harden_process() {
     #[cfg(target_os = "linux")]
     linux::harden_process();
+}
+
+/// Drops ambient privilege acquisition (`PR_SET_NO_NEW_PRIVS=1`) in addition to `PR_SET_DUMPABLE=0`.
+/// Used by sandboxed worker binaries (`twindesk-media`, `twindesk-view`).
+pub fn harden_sandboxed_worker() {
+    harden_process();
+    #[cfg(target_os = "linux")]
+    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is a safe process-hardening syscall.
+    unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    }
 }
 
 pub async fn detect_stack_summary() -> String {

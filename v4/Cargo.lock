@@ -1134,6 +1134,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "twindesk-media-worker"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "postcard",
+ "twindesk-media",
+ "twindesk-os",
+]
+
+[[package]]
 name = "twindesk-net"
 version = "4.0.0-alpha.1"
 dependencies = [
