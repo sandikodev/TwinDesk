@@ -4,11 +4,13 @@
 use twindesk_proto::sas::sha256_hex;
 
 pub const MAX_CLIP_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_HISTORY: usize = 30;
 
 #[derive(Clone, Debug, Default)]
 pub struct ClipboardEngine {
     last_hash: Option<String>,
     last_text: Option<String>,
+    history: Vec<String>,
 }
 
 impl ClipboardEngine {
@@ -27,12 +29,25 @@ impl ClipboardEngine {
             return false;
         }
         self.last_hash = Some(hash);
-        self.last_text = Some(text);
+        self.last_text = Some(text.clone());
+        self.history.retain(|h| h != &text);
+        self.history.insert(0, text);
+        if self.history.len() > MAX_HISTORY {
+            self.history.truncate(MAX_HISTORY);
+        }
         true
     }
 
     pub fn current_text(&self) -> Option<&str> {
         self.last_text.as_deref()
+    }
+
+    pub fn history(&self) -> &[String] {
+        &self.history
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
     }
 }
 

@@ -116,3 +116,52 @@ pub fn current_uid() -> u32 {
     // SAFETY: `geteuid` is always safe to call.
     unsafe { libc::geteuid() }
 }
+
+/// Enumerates active non-loopback, non-link-local IPv4 LAN addresses via `getifaddrs` (zero `ip`/`ifconfig`).
+pub fn list_lan_ipv4() -> Vec<std::net::Ipv4Addr> {
+    use std::net::Ipv4Addr;
+
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` allocates a linked list freed with `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut cur = addrs;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node from `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        let up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
+        let loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
+        if up && !loopback && !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` is non-null.
+            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+            if family == libc::AF_INET {
+                // SAFETY: `family == AF_INET` guarantees `sockaddr_in`.
+                let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: Matches successful `getifaddrs`.
+    unsafe { libc::freeifaddrs(addrs) };
+
+    // Prioritize private RFC 1918 LAN addresses (192.168/16, 10/8, 172.16/12) first.
+    out.sort_by_key(|ip| {
+        let o = ip.octets();
+        if o[0] == 192 && o[1] == 168 {
+            0
+        } else if o[0] == 10 {
+            1
+        } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+            2
+        } else {
+            3
+        }
+    });
+    out
+}

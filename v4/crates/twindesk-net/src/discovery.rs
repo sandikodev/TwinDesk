@@ -8,13 +8,51 @@ use tokio::net::UdpSocket;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Beacon {
+    #[serde(default = "default_beacon_type")]
+    pub t: String,
     pub v: u8,
     pub id: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default = "default_port")]
     pub port: u16,
+    #[serde(default)]
     pub fp: String,
+    #[serde(default)]
     pub os: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
     pub quic_v2: bool,
+}
+
+fn default_beacon_type() -> String {
+    "beacon".into()
+}
+
+fn default_port() -> u16 {
+    47800
+}
+
+impl Beacon {
+    /// Builds a v3-compatible host discovery beacon (discovered by Android, iOS, and v3/v4 desktops).
+    pub fn host_v1_v2(id: String, name: String, port: u16, fp: String) -> Self {
+        Self {
+            t: "beacon".into(),
+            v: 1,
+            id,
+            name,
+            port,
+            fp,
+            os: std::env::consts::OS.into(),
+            role: "host".into(),
+            quic_v2: true,
+        }
+    }
+
+    pub fn is_probe(&self) -> bool {
+        self.t == "probe"
+    }
 }
 
 /// Returns `true` for expected offline broadcast errno values on Linux/BSD/macOS.
@@ -65,15 +103,7 @@ mod tests {
         let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let target = rx.local_addr().unwrap();
 
-        let b = Beacon {
-            v: 2,
-            id: "node-alpha".into(),
-            name: "workstation".into(),
-            port: 47800,
-            fp: "a".repeat(64),
-            os: "linux".into(),
-            quic_v2: true,
-        };
+        let b = Beacon::host_v1_v2("node-alpha".into(), "workstation".into(), 47800, "a".repeat(64));
         send_beacon(&tx, &b, target).await.unwrap();
 
         let mut buf = [0u8; 512];

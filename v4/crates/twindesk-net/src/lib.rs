@@ -6,3 +6,4 @@ pub mod identity;
 pub mod quic;
 pub mod transfer;
 pub mod v1_lane;
+pub mod v1_wss;

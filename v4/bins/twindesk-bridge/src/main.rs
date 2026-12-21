@@ -13,15 +13,15 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::{Mutex, broadcast};
 use twindesk_core::ipc::{
-    DaemonStatus, DiscoveredPeer, DisplayRect, IpcRequest, IpcResponse, MAX_IPC_FRAME,
-    decode_frame, encode_frame,
+    DaemonStatus, DiscoveredPeer, DisplayRect, IpcRequest, IpcResponse, MAX_IPC_FRAME, NotifItem,
+    PairedPeerInfo, PendingPairInfo, decode_frame, encode_frame,
 };
 use twindesk_core::peer_manager::ConnectedPeer;
 use twindesk_core::xdg::AppPaths;
@@ -32,6 +32,11 @@ pub const BACKED_METHODS: &[&str] = &[
     "refreshFound",
     "connectAddress",
     "pair",
+    "respondPair",
+    "confirmCode",
+    "cancelPair",
+    "forget",
+    "forgetGuest",
     "disconnect",
     "qrPair",
     "qrShare",
@@ -145,17 +150,24 @@ async fn rpc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
     decode_frame(&body).map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_v3_state(
     status: &DaemonStatus,
     peers: &[ConnectedPeer],
     discovered: &[DiscoveredPeer],
     displays: &[DisplayRect],
+    paired_list: &[PairedPeerInfo],
+    pending_pair: Option<&PendingPairInfo>,
+    notifs: &[NotifItem],
     prefs: &UiPrefs,
 ) -> Value {
     let is_wayland = status.stack_summary.contains("Wayland");
     let session_type = if is_wayland { "wayland" } else { "x11" };
     let active_peer = peers.first();
-    let link_state = if active_peer.is_some() {
+    let phone_live = status.phone.as_ref().filter(|p| p.connected);
+    let link_state = if pending_pair.is_some() {
+        "pairing"
+    } else if active_peer.is_some() || phone_live.is_some() {
         "connected"
     } else {
         "idle"
@@ -181,15 +193,78 @@ fn build_v3_state(
         })
         .collect();
 
-    let peer_json = active_peer.map(|p| {
-        json!({
+    let peer_json = if let Some(p) = active_peer {
+        Some(json!({
             "id": p.device_id,
             "name": p.name,
             "os": format!("{:?}", p.os).to_lowercase(),
             "connected": true,
             "rtt": 1,
+        }))
+    } else {
+        phone_live.map(|ph| {
+            json!({
+                "id": ph.id,
+                "name": ph.name,
+                "os": ph.os,
+                "connected": true,
+                "battery": ph.battery,
+                "charging": ph.charging,
+                "rtt": 2,
+            })
+        })
+    };
+
+    let guests_json: Vec<Value> = paired_list
+        .iter()
+        .map(|g| {
+            json!({
+                "id": g.id,
+                "name": g.name,
+                "os": g.os,
+                "lastSeen": g.last_seen_ms,
+                "address": g.last_addr,
+            })
+        })
+        .collect();
+
+    let pair_banner = pending_pair.map(|p| {
+        json!({
+            "incoming": true,
+            "id": p.id,
+            "name": p.name,
+            "os": p.os,
+            "code": p.code,
+            "qr": p.is_qr,
+            "confirmed": p.client_confirmed,
         })
     });
+
+    let notifs_recent: Vec<Value> = notifs
+        .iter()
+        .map(|n| {
+            json!({
+                "id": n.id,
+                "app": n.app,
+                "appName": n.app_name,
+                "title": n.title,
+                "body": n.body,
+                "at": n.at_ms,
+            })
+        })
+        .collect();
+
+    let clip_hist: Vec<Value> = status
+        .clip_history
+        .iter()
+        .map(|t| json!({ "text": t }))
+        .collect();
+
+    let addrs = if status.lan_addrs.is_empty() {
+        vec![status.v1_wss_addr.clone()]
+    } else {
+        status.lan_addrs.clone()
+    };
 
     let displays_json: Vec<Value> = displays
         .iter()
@@ -236,22 +311,29 @@ fn build_v3_state(
         "modules": { "off": [], "restart": false },
         "link": {
             "state": link_state,
-            "paired": active_peer.is_some(),
-            "address": status.listen_addr,
-            "transport": "quic-v2",
+            "paired": !paired_list.is_empty() || active_peer.is_some(),
+            "address": status.v1_wss_addr,
+            "transport": if phone_live.is_some() { "v1-wss" } else { "quic-v2" },
+            "pair": pair_banner,
         },
+        "pair": pair_banner,
         "paired": active_peer.map(|p| json!({
             "macId": p.device_id,
             "macName": p.name,
             "os": format!("{:?}", p.os).to_lowercase(),
             "address": status.listen_addr,
         })),
-        "guests": [],
+        "guests": guests_json,
         "peer": peer_json,
-        "peerSession": null,
+        "peerSession": phone_live.map(|ph| json!({
+            "id": ph.id,
+            "name": ph.name,
+            "os": ph.os,
+            "kind": "phone",
+        })),
         "found": found_json,
         "discovery": { "active": true, "mode": "udp-47801" },
-        "addresses": [status.listen_addr],
+        "addresses": addrs,
         "stream": { "active": false, "watching": false, "remote": null },
         "wake": { "on": false, "supported": false, "peers": {}, "waking": null },
         "macInput": false,
@@ -274,7 +356,7 @@ fn build_v3_state(
         "clipboard": {
             "on": prefs.clip_on,
             "needsWlClipboard": false,
-            "history": status.last_clip_preview.as_ref().map(|t| vec![json!({"text": t})]).unwrap_or_default(),
+            "history": clip_hist,
         },
         "camera": { "on": false },
         "web": { "cfg": { "on": false }, "devices": [] },
@@ -299,7 +381,7 @@ fn build_v3_state(
         },
         "app": { "multi": format!("{:?}", status.mode) == "Mesh" },
         "proximityLockSupported": false,
-        "engines": { "input": "twindesk-proto-v4-ring", "transport": "quic-v2" },
+        "engines": { "input": "twindesk-proto-v4-ring", "transport": "quic-v2+v1-wss" },
         "updates": null,
         "localApi": null,
         "firewall": { "ok": true, "checking": false },
@@ -336,17 +418,26 @@ fn build_v3_state(
             "hideText": false,
             "batteryAlerts": false,
             "disconnectAlerts": false,
-            "shown": 0,
+            "shown": notifs_recent.len(),
             "sent": 0,
             "apps": [],
             "muted": [],
-            "recent": [],
+            "recent": notifs_recent,
         },
         "history": null,
         "chats": null,
         "startup": false,
         "setup": { "missing": [], "show": false },
-        "phone": null,
+        "phone": status.phone.as_ref().map(|ph| json!({
+            "id": ph.id,
+            "name": ph.name,
+            "os": ph.os,
+            "model": ph.model,
+            "maker": ph.maker,
+            "battery": ph.battery,
+            "charging": ph.charging,
+            "connected": ph.connected,
+        })),
         "adbQr": null,
         "peerCtl": null,
         "iosSign": null,
@@ -357,13 +448,15 @@ fn build_v3_state(
         "drop": null,
         "hub": { "connected": false },
         "net": {
-            "transport": "quic-v2",
+            "transport": if phone_live.is_some() { "v1-wss" } else { "quic-v2" },
             "tailscale": false,
             "ble": false,
             "radio": "off",
             "ifaces": [],
         },
         "_v4": {
+            "v1WssAddr": status.v1_wss_addr,
+            "lanAddrs": status.lan_addrs,
             "mediaRunning": status.media_running,
             "mediaPid": status.media_pid,
             "rxFiles": status.received_files,
@@ -391,8 +484,29 @@ async fn query_v3_state(st: &BridgeState) -> Result<Value, String> {
         Ok(IpcResponse::Displays(d)) => d,
         _ => Vec::new(),
     };
+    let paired_list = match rpc(&st.sock, &IpcRequest::ListPaired).await {
+        Ok(IpcResponse::PairedList(l)) => l,
+        _ => Vec::new(),
+    };
+    let pending_pair = match rpc(&st.sock, &IpcRequest::GetPendingPair).await {
+        Ok(IpcResponse::PendingPair(p)) => p,
+        _ => None,
+    };
+    let notifs = match rpc(&st.sock, &IpcRequest::ListNotifs).await {
+        Ok(IpcResponse::Notifs(n)) => n,
+        _ => Vec::new(),
+    };
     let prefs = st.prefs.lock().await.clone();
-    Ok(build_v3_state(&status, &peers, &discovered, &displays, &prefs))
+    Ok(build_v3_state(
+        &status,
+        &peers,
+        &discovered,
+        &displays,
+        &paired_list,
+        pending_pair.as_ref(),
+        &notifs,
+        &prefs,
+    ))
 }
 
 async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
@@ -414,25 +528,38 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             Ok(v) => v,
             Err(e) => json!({ "error": e }),
         },
-        "qrPair" => match rpc(&st.sock, &IpcRequest::GetStatus).await {
-            Ok(IpcResponse::Status(s)) => {
-                let (addr, port) = s
-                    .listen_addr
-                    .rsplit_once(':')
-                    .unwrap_or(("127.0.0.1", "47800"));
-                let nonce = &s.fingerprint[..s.fingerprint.len().min(16)];
-                let now_ms = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                let url = format!(
-                    "twindesk://pair?id={}&n={}&a={}&p={}&k={}",
-                    s.device_id, s.device_name, addr, port, nonce
-                );
-                json!({ "url": url, "until": now_ms + 600_000 })
+        "qrPair" => match rpc(&st.sock, &IpcRequest::GetQrPair).await {
+            Ok(IpcResponse::QrPair { url, until_ms, .. }) => {
+                json!({ "url": url, "until": until_ms })
             }
             _ => json!({ "url": "", "why": "Starting…" }),
         },
+        "respondPair" => {
+            let allow = args.first().and_then(Value::as_bool).unwrap_or(false);
+            push_state = true;
+            match rpc(&st.sock, &IpcRequest::RespondPair { allow }).await {
+                Ok(IpcResponse::Ok) => json!({ "ok": true }),
+                Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
+                _ => json!({ "ok": true }),
+            }
+        }
+        "confirmCode" => {
+            push_state = true;
+            let _ = rpc(&st.sock, &IpcRequest::RespondPair { allow: true }).await;
+            json!({ "ok": true })
+        }
+        "cancelPair" => {
+            push_state = true;
+            let _ = rpc(&st.sock, &IpcRequest::RespondPair { allow: false }).await;
+            json!({ "ok": true })
+        }
+        "forget" | "forgetGuest" => {
+            push_state = true;
+            if let Some(id) = args.first().and_then(Value::as_str) {
+                let _ = rpc(&st.sock, &IpcRequest::ForgetPaired { id: id.into() }).await;
+            }
+            json!({ "ok": true })
+        }
         "qrShare" => json!({ "on": false, "until": 0 }),
         "wallpaper" => Value::Null,
         "phoneAssets" => json!({ "apk": false, "adb": false }),
@@ -497,19 +624,15 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
         }
         "copyText" | "copyLiteral" => {
             let text = args.first().and_then(Value::as_str).unwrap_or("").to_string();
-            if let Ok(IpcResponse::Peers(peers)) = rpc(&st.sock, &IpcRequest::ListPeers).await
-                && let Some(p) = peers.first()
-            {
-                let _ = rpc(
-                    &st.sock,
-                    &IpcRequest::SendClipboard {
-                        peer_id: p.device_id.clone(),
-                        text,
-                    },
-                )
-                .await;
-                push_state = true;
-            }
+            let _ = rpc(
+                &st.sock,
+                &IpcRequest::SendClipboard {
+                    peer_id: "*".into(),
+                    text,
+                },
+            )
+            .await;
+            push_state = true;
             json!({ "ok": true })
         }
         "sendFiles" => {
@@ -1022,10 +1145,14 @@ mod tests {
             device_name: "enigma".into(),
             fingerprint: "aa".repeat(32),
             listen_addr: "127.0.0.1:47800".into(),
+            v1_wss_addr: "0.0.0.0:47800".into(),
+            lan_addrs: vec!["203.0.113.5".into()],
             mode: SessionMode::Exclusive,
             kvm_phase: KvmPhase::Home,
             peer_count: 0,
+            phone: None,
             last_clip_preview: None,
+            clip_history: vec![],
             received_files: 0,
             rx_kvm_moves: 0,
             rx_kvm_keys: 0,
@@ -1033,7 +1160,7 @@ mod tests {
             media_pid: None,
             stack_summary: "linux/Wayland desktop=swayfx".into(),
         };
-        let v = build_v3_state(&status, &[], &[], &[], &UiPrefs::default());
+        let v = build_v3_state(&status, &[], &[], &[], &[], None, &[], &UiPrefs::default());
         for key in [
             "device", "link", "found", "kvm", "kvmState", "clipboard", "files", "session", "ui",
             "look", "setup", "notifs", "net", "_v4",

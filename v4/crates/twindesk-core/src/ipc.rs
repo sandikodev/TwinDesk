@@ -49,6 +49,47 @@ pub struct DiscoveredPeer {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPairInfo {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub code: String,
+    pub is_qr: bool,
+    pub client_confirmed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedPeerInfo {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub last_addr: String,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneInfo {
+    pub id: String,
+    pub name: String,
+    pub os: String,
+    pub model: String,
+    pub maker: String,
+    pub battery: Option<u8>,
+    pub charging: bool,
+    pub connected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifItem {
+    pub id: String,
+    pub app: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
@@ -56,6 +97,16 @@ pub enum IpcRequest {
     ListDiscovered,
     ListDisplays,
     ListEvdev,
+    GetQrPair,
+    GetPendingPair,
+    RespondPair {
+        allow: bool,
+    },
+    ListPaired,
+    ForgetPaired {
+        id: String,
+    },
+    ListNotifs,
     StartMedia {
         target_fps: u32,
     },
@@ -100,10 +151,14 @@ pub struct DaemonStatus {
     pub device_name: String,
     pub fingerprint: String,
     pub listen_addr: String,
+    pub v1_wss_addr: String,
+    pub lan_addrs: Vec<String>,
     pub mode: SessionMode,
     pub kvm_phase: KvmPhase,
     pub peer_count: usize,
+    pub phone: Option<PhoneInfo>,
     pub last_clip_preview: Option<String>,
+    pub clip_history: Vec<String>,
     pub received_files: u64,
     pub rx_kvm_moves: u64,
     pub rx_kvm_keys: u64,
@@ -113,6 +168,7 @@ pub struct DaemonStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Pong,
     Status(DaemonStatus),
@@ -123,6 +179,15 @@ pub enum IpcResponse {
         devices: Vec<EvdevInfo>,
         denied: usize,
     },
+    QrPair {
+        url: String,
+        until_ms: u64,
+        addresses: Vec<String>,
+        port: u16,
+    },
+    PendingPair(Option<PendingPairInfo>),
+    PairedList(Vec<PairedPeerInfo>),
+    Notifs(Vec<NotifItem>),
     MediaState {
         running: bool,
         pid: Option<u32>,

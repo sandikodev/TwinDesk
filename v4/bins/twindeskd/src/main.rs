@@ -1,6 +1,8 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
 //! Zero-GC headless TwinDesk v4 core daemon (`twindeskd`).
 
+mod v1_server;
+
 use std::collections::HashMap;
 use std::env;
 use std::fs;
@@ -13,16 +15,17 @@ use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UdpSocket, UnixListener, UnixStream};
+use tokio::net::{TcpListener, UdpSocket, UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, oneshot, watch};
 use tracing::{info, warn};
 use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
 use twindesk_core::ipc::{
     DaemonStatus, DiscoveredPeer, DisplayRect, EvdevInfo, IpcRequest, IpcResponse, MAX_IPC_FRAME,
-    decode_frame, encode_frame,
+    NotifItem, PairedPeerInfo, PendingPairInfo, PhoneInfo, decode_frame, encode_frame,
 };
+use twindesk_core::paired::{PairedStore, QrTicket, now_unix_ms};
 use twindesk_core::peer_manager::{ConnectedPeer, PeerManager};
 use twindesk_core::xdg::AppPaths;
 use twindesk_media::{MediaCommand, MediaEvent, VideoCodec};
@@ -194,24 +197,33 @@ impl MediaSupervisor {
     }
 }
 
-struct DaemonState {
-    paths: AppPaths,
-    config: Config,
-    identity: NodeIdentity,
-    endpoint: Endpoint,
-    listen_addr: SocketAddr,
-    stack_summary: String,
-    peers: RwLock<PeerManager>,
+pub(crate) struct DaemonState {
+    pub paths: AppPaths,
+    pub config: Config,
+    pub identity: NodeIdentity,
+    pub endpoint: Endpoint,
+    pub listen_addr: SocketAddr,
+    pub v1_wss_addr: SocketAddr,
+    pub lan_addrs: Vec<String>,
+    pub stack_summary: String,
+    pub peers: RwLock<PeerManager>,
     links: RwLock<HashMap<String, ActivePeerLink>>,
-    discovered: RwLock<HashMap<String, (Beacon, IpAddr, Instant)>>,
-    clipboard: RwLock<ClipboardEngine>,
+    pub discovered: RwLock<HashMap<String, (Beacon, IpAddr, Instant)>>,
+    pub paired: RwLock<PairedStore>,
+    pub qr_ticket: Mutex<Option<QrTicket>>,
+    pub pending_pair: RwLock<Option<PendingPairInfo>>,
+    pub pair_decision_tx: Mutex<Option<oneshot::Sender<bool>>>,
+    pub phone: RwLock<Option<PhoneInfo>>,
+    pub notifs: RwLock<Vec<NotifItem>>,
+    pub clipboard: RwLock<ClipboardEngine>,
+    pub clip_broadcast: broadcast::Sender<String>,
     media: Mutex<MediaSupervisor>,
     #[cfg(target_os = "linux")]
     uinput: Option<std::sync::Mutex<twindesk_os::linux_uinput::UinputBackend>>,
     next_transfer_id: AtomicU64,
     next_clip_seq: AtomicU64,
     next_kvm_seq: AtomicU64,
-    received_files: AtomicU64,
+    pub received_files: AtomicU64,
     rx_kvm_moves: AtomicU64,
     rx_kvm_keys: AtomicU64,
     kvm_coalescer: AtomicMoveCoalescer,
@@ -303,11 +315,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let bind_addr: SocketAddr =
         cli.bind.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], config.listen_port)));
-    let endpoint = bind_endpoint(bind_addr, &identity)?;
+    let endpoint = match bind_endpoint(bind_addr, &identity) {
+        Ok(ep) => ep,
+        Err(_) if bind_addr.port() != 0 => {
+            warn!(port = bind_addr.port(), "QUIC port busy, falling back to ephemeral port");
+            bind_endpoint(SocketAddr::new(bind_addr.ip(), 0), &identity)?
+        }
+        Err(e) => return Err(e.into()),
+    };
     let listen_addr = endpoint.local_addr()?;
+
+    // Dual-stack v1 WSS/TLS TCP server for real TwinDesk Android/iOS smartphones & v3 desktops.
+    let v1_bind = SocketAddr::new(bind_addr.ip(), bind_addr.port());
+    let v1_listener = match TcpListener::bind(v1_bind).await {
+        Ok(l) => l,
+        Err(_) => {
+            warn!(port = v1_bind.port(), "v1 WSS TCP port busy, falling back to ephemeral port");
+            TcpListener::bind(SocketAddr::new(bind_addr.ip(), 0)).await?
+        }
+    };
+    let v1_wss_addr = v1_listener.local_addr()?;
+    let lan_addrs = twindesk_os::lan_ipv4_strings();
 
     let stack_summary = twindesk_os::detect_stack_summary().await;
     let peers = PeerManager::new(config.mode, config.edges.clone());
+    let paired = PairedStore::load(paths.paired_file());
+    let (clip_broadcast, _) = broadcast::channel(32);
 
     #[cfg(target_os = "linux")]
     let uinput = if cli.inject_input {
@@ -333,11 +366,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         identity,
         endpoint: endpoint.clone(),
         listen_addr,
+        v1_wss_addr,
+        lan_addrs,
         stack_summary,
         peers: RwLock::new(peers),
         links: RwLock::new(HashMap::new()),
         discovered: RwLock::new(HashMap::new()),
+        paired: RwLock::new(paired),
+        qr_ticket: Mutex::new(None),
+        pending_pair: RwLock::new(None),
+        pair_decision_tx: Mutex::new(None),
+        phone: RwLock::new(None),
+        notifs: RwLock::new(Vec::new()),
         clipboard: RwLock::new(ClipboardEngine::new()),
+        clip_broadcast,
         media: Mutex::new(MediaSupervisor::new()),
         #[cfg(target_os = "linux")]
         uinput,
@@ -366,12 +408,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         device_id = %state.config.device_id,
         fp = %&state.identity.fingerprint[..16],
         quic = %state.listen_addr,
+        v1_wss = %state.v1_wss_addr,
+        lan = ?state.lan_addrs,
         ipc = %sock_path.display(),
         stack = %state.stack_summary,
         "twindeskd started"
     );
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    // v1 WSS/TLS server for real TwinDesk Android/iOS smartphones & v3 desktop interop.
+    let v1_task = tokio::spawn(v1_server::run_v1_wss_server(
+        v1_listener,
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+    ));
 
     // QUIC v2 accept loop.
     let quic_state = Arc::clone(&state);
@@ -433,17 +484,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         };
         let _ = sock.set_broadcast(true);
-        let beacon = Beacon {
-            v: 2,
-            id: disc_state.config.device_id.clone(),
-            name: disc_state.config.device_name.clone(),
-            port: disc_state.listen_addr.port(),
-            fp: disc_state.identity.fingerprint.clone(),
-            os: std::env::consts::OS.into(),
-            quic_v2: true,
-        };
+        let beacon = Beacon::host_v1_v2(
+            disc_state.config.device_id.clone(),
+            disc_state.config.device_name.clone(),
+            disc_state.v1_wss_addr.port(),
+            disc_state.identity.fingerprint.clone(),
+        );
         let bcast = SocketAddr::from(([255, 255, 255, 255], discovery_port));
-        let mut tick = tokio::time::interval(Duration::from_secs(3));
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
         let mut buf = [0u8; 2048];
         loop {
             tokio::select! {
@@ -456,11 +504,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && let Some(peer_beacon) = decode_beacon(&buf[..n])
                         && peer_beacon.id != disc_state.config.device_id
                     {
-                        disc_state
-                            .discovered
-                            .write()
-                            .await
-                            .insert(peer_beacon.id.clone(), (peer_beacon, from.ip(), Instant::now()));
+                        if peer_beacon.is_probe() {
+                            // Unicast reply required by iOS & Android subnet probes.
+                            let _ = send_beacon(&sock, &beacon, from).await;
+                        } else {
+                            disc_state
+                                .discovered
+                                .write()
+                                .await
+                                .insert(peer_beacon.id.clone(), (peer_beacon, from.ip(), Instant::now()));
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Lightweight 2-way Wayland clipboard watcher: forwards new local text to connected v1/v2 peers.
+    let clip_state = Arc::clone(&state);
+    let mut clip_shutdown = shutdown_rx.clone();
+    let clip_task = tokio::spawn(async move {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (&clip_state, &mut clip_shutdown);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut tick = tokio::time::interval(Duration::from_millis(800));
+            loop {
+                tokio::select! {
+                    _ = clip_shutdown.changed() => break,
+                    _ = tick.tick() => {
+                        let has_active_peer = clip_state.phone.read().await.as_ref().is_some_and(|p| p.connected)
+                            || !clip_state.links.read().await.is_empty();
+                        if !has_active_peer {
+                            continue;
+                        }
+                        if let Ok(Ok(Some(text))) = tokio::task::spawn_blocking(
+                            twindesk_os::linux_wayland::read_wayland_clipboard_text,
+                        ).await
+                            && clip_state.clipboard.write().await.accept_text(text.clone())
+                        {
+                            let _ = clip_state.clip_broadcast.send(text);
+                        }
                     }
                 }
             }
@@ -479,6 +565,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     state.media.lock().await.stop().await;
     endpoint.close(0u32.into(), b"shutdown");
+    let _ = v1_task.await;
+    let _ = clip_task.await;
     let _ = disc_task.await;
     let _ = quic_task.await;
     let _ = ipc_task.await;
@@ -721,23 +809,29 @@ async fn handle_ipc_client(
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::GetStatus => {
             let pm = state.peers.read().await;
-            let clip = state
-                .clipboard
-                .read()
-                .await
-                .current_text()
-                .map(|s| s.chars().take(64).collect());
+            let (clip, clip_history) = {
+                let c = state.clipboard.read().await;
+                (
+                    c.current_text().map(|s| s.chars().take(64).collect()),
+                    c.history().to_vec(),
+                )
+            };
             let (media_running, media_pid) = state.media.lock().await.refresh_liveness();
+            let phone = state.phone.read().await.clone();
             IpcResponse::Status(DaemonStatus {
                 version: env!("CARGO_PKG_VERSION").into(),
                 device_id: state.config.device_id.clone(),
                 device_name: state.config.device_name.clone(),
                 fingerprint: state.identity.fingerprint.clone(),
                 listen_addr: state.listen_addr.to_string(),
+                v1_wss_addr: state.v1_wss_addr.to_string(),
+                lan_addrs: state.lan_addrs.clone(),
                 mode: pm.mode(),
                 kvm_phase: pm.kvm_phase().clone(),
-                peer_count: pm.peers().len(),
+                peer_count: pm.peers().len() + usize::from(phone.as_ref().is_some_and(|p| p.connected)),
+                phone,
                 last_clip_preview: clip,
+                clip_history,
                 received_files: state.received_files.load(Ordering::Relaxed),
                 rx_kvm_moves: state.rx_kvm_moves.load(Ordering::Relaxed),
                 rx_kvm_keys: state.rx_kvm_keys.load(Ordering::Relaxed),
@@ -815,6 +909,78 @@ async fn handle_ipc_client(
                 denied: 0,
             }
         }
+        IpcRequest::GetQrPair => {
+            let now_ms = now_unix_ms();
+            let ticket = {
+                let mut guard = state.qr_ticket.lock().await;
+                if !guard.as_ref().is_some_and(|t| t.is_valid(now_ms)) {
+                    let rng = SystemRandom::new();
+                    let mut raw = [0u8; 8];
+                    rng.fill(&mut raw).expect("CSPRNG");
+                    *guard = Some(QrTicket {
+                        nonce: hex_encode(&raw),
+                        until_ms: now_ms + 10 * 60 * 1000,
+                    });
+                }
+                guard.clone().unwrap()
+            };
+            let addrs: Vec<String> = if state.lan_addrs.is_empty() {
+                vec![state.v1_wss_addr.ip().to_string()]
+            } else {
+                state.lan_addrs.iter().take(4).cloned().collect()
+            };
+            let port = state.v1_wss_addr.port();
+            let url = format!(
+                "twindesk://pair?id={}&n={}&a={}&p={}&k={}",
+                state.config.device_id,
+                state.config.device_name,
+                addrs.join(","),
+                port,
+                ticket.nonce
+            );
+            IpcResponse::QrPair {
+                url,
+                until_ms: ticket.until_ms,
+                addresses: addrs,
+                port,
+            }
+        }
+        IpcRequest::GetPendingPair => {
+            IpcResponse::PendingPair(state.pending_pair.read().await.clone())
+        }
+        IpcRequest::RespondPair { allow } => {
+            if let Some(tx) = state.pair_decision_tx.lock().await.take() {
+                let _ = tx.send(allow);
+                IpcResponse::Ok
+            } else {
+                IpcResponse::Error("no pending pairing request".into())
+            }
+        }
+        IpcRequest::ListPaired => {
+            let list = state
+                .paired
+                .read()
+                .await
+                .list()
+                .into_iter()
+                .map(|d| PairedPeerInfo {
+                    id: d.id,
+                    name: d.name,
+                    os: d.os,
+                    last_addr: d.last_addr,
+                    last_seen_ms: d.last_seen_ms,
+                })
+                .collect();
+            IpcResponse::PairedList(list)
+        }
+        IpcRequest::ForgetPaired { id } => {
+            if state.paired.write().await.forget(&id) {
+                IpcResponse::Ok
+            } else {
+                IpcResponse::Error(format!("paired device {id} not found"))
+            }
+        }
+        IpcRequest::ListNotifs => IpcResponse::Notifs(state.notifs.read().await.clone()),
         IpcRequest::StartMedia { target_fps } => {
             match state.media.lock().await.start(target_fps).await {
                 Ok((pid, hw_accel)) => IpcResponse::MediaState {
@@ -865,30 +1031,35 @@ async fn handle_ipc_client(
             }
         }
         IpcRequest::SendClipboard { peer_id, text } => {
-            let tx = state
-                .links
-                .read()
-                .await
-                .get(&peer_id)
-                .map(|l| Arc::clone(&l.control_tx));
-            match tx {
-                Some(control_tx) => {
-                    let seq = state.next_clip_seq.fetch_add(1, Ordering::Relaxed);
-                    state.clipboard.write().await.accept_text(text.clone());
-                    let msg = ControlMsg::ClipText {
-                        text,
-                        stamp: Some(PoolStamp {
-                            origin: state.config.device_id.clone(),
-                            seq,
-                            hops: 0,
-                        }),
-                    };
-                    match send_control(&mut *control_tx.lock().await, &msg).await {
-                        Ok(()) => IpcResponse::Ok,
-                        Err(e) => IpcResponse::Error(e.to_string()),
+            state.clipboard.write().await.accept_text(text.clone());
+            let _ = state.clip_broadcast.send(text.clone());
+            if peer_id == "*" || peer_id == "phone" {
+                IpcResponse::Ok
+            } else {
+                let tx = state
+                    .links
+                    .read()
+                    .await
+                    .get(&peer_id)
+                    .map(|l| Arc::clone(&l.control_tx));
+                match tx {
+                    Some(control_tx) => {
+                        let seq = state.next_clip_seq.fetch_add(1, Ordering::Relaxed);
+                        let msg = ControlMsg::ClipText {
+                            text,
+                            stamp: Some(PoolStamp {
+                                origin: state.config.device_id.clone(),
+                                seq,
+                                hops: 0,
+                            }),
+                        };
+                        match send_control(&mut *control_tx.lock().await, &msg).await {
+                            Ok(()) => IpcResponse::Ok,
+                            Err(e) => IpcResponse::Error(e.to_string()),
+                        }
                     }
+                    None => IpcResponse::Ok,
                 }
-                None => IpcResponse::Error(format!("peer {peer_id} is not connected")),
             }
         }
         IpcRequest::KvmMove { peer_id, dx, dy } => {

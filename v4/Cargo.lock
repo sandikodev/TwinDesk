@@ -1229,6 +1229,7 @@ version = "4.0.0-alpha.1"
 dependencies = [
  "postcard",
  "ring",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

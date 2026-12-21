@@ -29,7 +29,7 @@ async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn st
 }
 
 fn usage() -> &'static str {
-    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|media-start [fps]|media-stop|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|notify <summary> <body>|shutdown>"
+    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|qr|pending|allow|deny|paired|forget <id>|notifs|media-start [fps]|media-stop|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id|*> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|notify <summary> <body>|shutdown>"
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -57,6 +57,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("discover") => IpcRequest::ListDiscovered,
         Some("displays") => IpcRequest::ListDisplays,
         Some("evdev") => IpcRequest::ListEvdev,
+        Some("qr") => IpcRequest::GetQrPair,
+        Some("pending") => IpcRequest::GetPendingPair,
+        Some("allow") => IpcRequest::RespondPair { allow: true },
+        Some("deny") => IpcRequest::RespondPair { allow: false },
+        Some("paired") => IpcRequest::ListPaired,
+        Some("forget") if rest.len() >= 2 => IpcRequest::ForgetPaired {
+            id: rest[1].clone(),
+        },
+        Some("notifs") => IpcRequest::ListNotifs,
         Some("media-start") => IpcRequest::StartMedia {
             target_fps: rest
                 .get(1)
@@ -106,9 +115,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  device_id : {}", s.device_id);
             println!("  fp        : {}", s.fingerprint);
             println!("  quic      : {}", s.listen_addr);
+            println!("  v1_wss    : {}", s.v1_wss_addr);
+            if !s.lan_addrs.is_empty() {
+                println!("  lan       : {}", s.lan_addrs.join(", "));
+            }
             println!("  mode      : {:?}", s.mode);
             println!("  kvm       : {:?}", s.kvm_phase);
             println!("  peers     : {}", s.peer_count);
+            if let Some(p) = s.phone {
+                let bat = p.battery.map_or_else(|| "?".into(), |b| format!("{b}%"));
+                println!(
+                    "  phone     : {} ({}, {} bat={}{})",
+                    p.name,
+                    p.os,
+                    if p.connected { "connected" } else { "offline" },
+                    bat,
+                    if p.charging { "+" } else { "" }
+                );
+            }
             println!("  rx_files  : {}", s.received_files);
             println!("  rx_kvm    : {} moves, {} keys", s.rx_kvm_moves, s.rx_kvm_keys);
             if s.media_running {
@@ -175,6 +199,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if denied > 0 {
                     println!("(skipped {denied} unreadable /dev/input/event* nodes)");
+                }
+            }
+        }
+        IpcResponse::QrPair {
+            url,
+            addresses,
+            port,
+            ..
+        } => {
+            println!("QR pair URL (LAN {} port {port}):", addresses.join(", "));
+            println!("  {url}");
+        }
+        IpcResponse::PendingPair(p) => match p {
+            Some(req) => println!(
+                "PENDING PAIR: {} ({}, id={}) code={} qr={} client_confirmed={}",
+                req.name, req.os, req.id, req.code, req.is_qr, req.client_confirmed
+            ),
+            None => println!("No pending pairing requests."),
+        },
+        IpcResponse::PairedList(list) => {
+            if list.is_empty() {
+                println!("No paired devices saved.");
+            } else {
+                for d in list {
+                    println!("{} ({}) [{}] last_addr={}", d.name, d.os, d.id, d.last_addr);
+                }
+            }
+        }
+        IpcResponse::Notifs(list) => {
+            if list.is_empty() {
+                println!("No notifications received.");
+            } else {
+                for n in list {
+                    println!("[{}] {}: {}", n.app_name, n.title, n.body);
                 }
             }
         }

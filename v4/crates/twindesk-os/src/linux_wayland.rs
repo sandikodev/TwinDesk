@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
 use wayland_client::protocol::{wl_output, wl_registry, wl_seat};
@@ -13,6 +13,7 @@ use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
 use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
 use wayland_protocols_wlr::data_control::v1::client::{
     zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1,
+    zwlr_data_control_source_v1,
 };
 
 use crate::traits::{DisplayInfo, OsError};
@@ -347,4 +348,128 @@ pub fn read_wayland_clipboard_text() -> Result<Option<String>, OsError> {
         buf.truncate(MAX_CLIP_BYTES);
     }
     Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+// ---- Native Wayland Clipboard Write (zwlr_data_control_source_v1) ----
+
+struct ClipWriteState {
+    seat: Option<wl_seat::WlSeat>,
+    mgr: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
+    payload: Vec<u8>,
+    cancelled: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ClipWriteState {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            if interface == "wl_seat" && state.seat.is_none() {
+                state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+            } else if interface == "zwlr_data_control_manager_v1" && state.mgr.is_none() {
+                state.mgr = Some(reg.bind(name, version.min(2), qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<zwlr_data_control_source_v1::ZwlrDataControlSourceV1, ()> for ClipWriteState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_data_control_source_v1::ZwlrDataControlSourceV1,
+        event: zwlr_data_control_source_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_source_v1::Event::Send { fd, .. } => {
+                let mut f = File::from(fd);
+                let _ = f.write_all(&state.payload);
+            }
+            zwlr_data_control_source_v1::Event::Cancelled => {
+                state.cancelled = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for ClipWriteState {
+    fn event(
+        _: &mut Self,
+        _: &zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+        _: zwlr_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+
+    wayland_client::event_created_child!(ClipWriteState, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
+delegate_noop!(ClipWriteState: ignore wl_seat::WlSeat);
+delegate_noop!(ClipWriteState: ignore zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
+delegate_noop!(ClipWriteState: ignore zwlr_data_control_offer_v1::ZwlrDataControlOfferV1);
+
+/// Sets the Wayland clipboard natively via `zwlr_data_control_v1` on a lightweight background thread
+/// that serves paste requests until another application takes over the selection (zero `wl-copy`).
+pub fn spawn_wayland_clipboard_writer(text: String) {
+    if text.is_empty() || text.len() > MAX_CLIP_BYTES {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("td4-wl-clip".into())
+        .spawn(move || {
+            let Ok(conn) = Connection::connect_to_env() else {
+                return;
+            };
+            let mut queue = conn.new_event_queue::<ClipWriteState>();
+            let qh = queue.handle();
+            let _reg = conn.display().get_registry(&qh, ());
+
+            let mut state = ClipWriteState {
+                seat: None,
+                mgr: None,
+                payload: text.into_bytes(),
+                cancelled: false,
+            };
+            if queue.roundtrip(&mut state).is_err() {
+                return;
+            }
+            let (Some(seat), Some(mgr)) = (state.seat.clone(), state.mgr.clone()) else {
+                return;
+            };
+            let dev = mgr.get_data_device(&seat, &qh, ());
+            let src = mgr.create_data_source(&qh, ());
+            for mime in [
+                "text/plain;charset=utf-8",
+                "UTF8_STRING",
+                "text/plain",
+                "STRING",
+            ] {
+                src.offer(mime.to_string());
+            }
+            dev.set_selection(Some(&src));
+            let _ = conn.flush();
+
+            while !state.cancelled {
+                if queue.blocking_dispatch(&mut state).is_err() {
+                    break;
+                }
+            }
+        });
 }

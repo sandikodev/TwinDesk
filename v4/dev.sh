@@ -82,10 +82,12 @@ case "$cmd" in
     ROOT="/tmp/td4-dev-bridge"
     rm -rf "$ROOT"
     trap 'kill "${DPID:-}" 2>/dev/null || true; rm -rf "$ROOT"' EXIT INT TERM
-    "$BIN/twindeskd" --root "$ROOT" --bind 127.0.0.1:0 &
+    "$BIN/twindeskd" --root "$ROOT" --bind 0.0.0.0:47800 &
     DPID=$!
     wait_sock "$ROOT/run/control.sock"
-    echo "Open http://127.0.0.1:${PORT}/linux/app.html in any browser to test TwinDesk v3 UI on Rust twindeskd!"
+    "$BIN/twindesk" --root "$ROOT" status
+    "$BIN/twindesk" --root "$ROOT" qr
+    echo "Open http://127.0.0.1:${PORT}/linux/app.html in Chrome to test TwinDesk v3 UI + scan QR from your smartphone!"
     "$BIN/twindesk-bridge" --root "$ROOT" --v3-root "$V3_ROOT" --bind "127.0.0.1:${PORT}"
     "$BIN/twindesk" --root "$ROOT" shutdown || true
     wait "$DPID" 2>/dev/null || true
@@ -160,6 +162,28 @@ case "$cmd" in
 
   bench)
     cargo run --release --locked -p twindesk-proto --example bench_aead
+    ;;
+
+  verify-all)
+    BIN="$(pick_bin_dir)"
+    ROOT="/tmp/td4-verify-all"
+    rm -rf "$ROOT"
+    trap 'kill "${DPID:-}" "${BPID:-}" 2>/dev/null || true; rm -rf "$ROOT"' EXIT INT TERM
+    "$BIN/twindeskd" --root "$ROOT" --bind 0.0.0.0:0 --discovery-port 0 >/dev/null 2>&1 &
+    DPID=$!
+    wait_sock "$ROOT/run/control.sock"
+    QR_URL="$("$BIN/twindesk" --root "$ROOT" qr | grep -oE 'twindesk://pair\?[^ ]+')"
+    node "$SCRIPT_DIR/scripts/sim-phone.mjs" "$QR_URL" "$BIN/twindesk" "$ROOT"
+    "$BIN/twindesk-bridge" --root "$ROOT" --v3-root "$V3_ROOT" --bind 127.0.0.1:47888 >/dev/null 2>&1 &
+    BPID=$!
+    for _ in $(seq 1 30); do curl -sf http://127.0.0.1:47888/__td4__/parity >/dev/null && break; sleep 0.1; done
+    node "$SCRIPT_DIR/scripts/verify-ui.mjs" http://127.0.0.1:47888/linux/app.html
+    "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null
+    kill "$BPID" 2>/dev/null || true
+    wait "$DPID" 2>/dev/null || true
+    trap - EXIT
+    rm -rf "$ROOT"
+    echo "VERIFY-ALL OK"
     ;;
 
   clean-tmp)

@@ -4,5 +4,6 @@
 pub mod clipboard;
 pub mod config;
 pub mod ipc;
+pub mod paired;
 pub mod peer_manager;
 pub mod xdg;
