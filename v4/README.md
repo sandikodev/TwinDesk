@@ -12,27 +12,21 @@ Clean-slate, zero-GC Rust workspace for TwinDesk v4 — wire-compatible with Twi
 - `bins/twindeskd` — Zero-GC headless core daemon (QUIC v2 transport, KVM/clipboard/file engine, `MediaSupervisor`).
 - `bins/twindesk-cli` (`twindesk`) — Binary IPC CLI client over `$XDG_RUNTIME_DIR/twindesk/control.sock`.
 - `bins/twindesk-ui` — On-demand native Wayland `xdg_shell` + `wl_shm` dashboard (embedded 5×7 bitmap text, interactive pointer/keyboard buttons) + `--tray` native Freedesktop `StatusNotifierItem` over `zbus` (zero Electron/WebKitGTK, 0 MiB RSS when closed).
+- `bins/twindesk-bridge` — Strangler-Fig dev/compatibility bridge serving the original TwinDesk v3 HTML/CSS/JS frontend read-only over `twindeskd` `0600` IPC with a live `[RUST]` / `[GAP]` parity tracker.
 - `bins/twindesk-sysd` — Tiny Polkit-gated D-Bus helper (`org.twindesk.System1`) for `/dev/uinput` FD-passing without `/bin/sh`.
 - `bins/twindesk-media` — Sandboxed fault-isolated media worker (`PR_SET_DUMPABLE=0` + `PR_SET_NO_NEW_PRIVS=1`, zero TLS/QUIC keys).
 
 See [`BENCHMARK.md`](./BENCHMARK.md) for measured v3-vs-v4 benchmarks and [`RFC-UPSTREAM.md`](./RFC-UPSTREAM.md) for the incremental upstream adoption proposal.
 
-## Quick Start
+## Quick Start (`just` or `./dev.sh`)
 
 ```bash
-cargo test --workspace --locked
-cargo clippy --workspace --all-targets -- -D warnings
-cargo build --release --locked --bins
-
-# Run daemon in an isolated temp root (add --inject-input for live /dev/uinput KVM)
-cargo run -p twindeskd -- --root /tmp/td4 --bind 127.0.0.1:0
-# In another shell:
-cargo run -p twindesk-cli -- --root /tmp/td4 status
-cargo run -p twindesk-cli -- --root /tmp/td4 discover
-cargo run -p twindesk-cli -- --root /tmp/td4 displays
-cargo run -p twindesk-cli -- --root /tmp/td4 evdev
-cargo run -p twindesk-cli -- --root /tmp/td4 media-start 60
-cargo run -p twindesk-ui -- --root /tmp/td4 --once
-cargo run -p twindesk-ui -- --root /tmp/td4 --tray --once
-cargo run -p twindesk-cli -- --root /tmp/td4 shutdown
+# Works with `just <cmd>` (if installed) OR `./dev.sh <cmd>` (zero extra tools)
+./dev.sh test        # cargo test --workspace --locked
+./dev.sh lint        # cargo clippy --workspace --all-targets -- -D warnings
+./dev.sh parity      # live v3 preload-app.js vs v4 IPC coverage score
+./dev.sh smoke       # 2-node QUIC v2 + 8 MiB file + KVM + UI + tray + bridge + media SIGKILL
+./dev.sh dev         # isolated twindeskd + native Wayland UI + tray in /tmp/td4-dev
+./dev.sh dev-pair    # 2 local QUIC v2 peers auto-dialed + native UI
+./dev.sh dev-bridge  # original TwinDesk v3 UI on http://127.0.0.1:47880/linux/app.html over Rust twindeskd
 ```

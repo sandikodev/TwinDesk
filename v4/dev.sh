@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# TwinDesk v4 developer & parity runner (works identically via `just <cmd>` or `./dev.sh <cmd>`).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+V3_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/td4-target}"
+export RUST_LOG="${RUST_LOG:-info,twindeskd=debug}"
+
+cd "$SCRIPT_DIR"
+
+pick_bin_dir() {
+  if [ -x "$CARGO_TARGET_DIR/release/twindeskd" ] && [ -x "$CARGO_TARGET_DIR/release/twindesk-bridge" ]; then
+    echo "$CARGO_TARGET_DIR/release"
+  else
+    cargo build --bins
+    echo "$CARGO_TARGET_DIR/debug"
+  fi
+}
+
+wait_sock() {
+  local sock="$1"
+  for _ in $(seq 1 50); do
+    [ -S "$sock" ] && return 0
+    sleep 0.1
+  done
+  echo "Timed out waiting for $sock" >&2
+  return 1
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  dev)
+    BIN="$(pick_bin_dir)"
+    ROOT="/tmp/td4-dev"
+    rm -rf "$ROOT"
+    trap 'kill "${DPID:-}" "${TPID:-}" 2>/dev/null || true; rm -rf "$ROOT"' EXIT INT TERM
+    "$BIN/twindeskd" --root "$ROOT" --bind 127.0.0.1:0 &
+    DPID=$!
+    wait_sock "$ROOT/run/control.sock"
+    "$BIN/twindesk" --root "$ROOT" status
+    "$BIN/twindesk-ui" --root "$ROOT" --tray &
+    TPID=$!
+    echo "Opening native Wayland twindesk-ui (close window or press Ctrl-C to stop)..."
+    "$BIN/twindesk-ui" --root "$ROOT" || true
+    "$BIN/twindesk" --root "$ROOT" shutdown || true
+    wait "$DPID" 2>/dev/null || true
+    ;;
+
+  dev-pair)
+    BIN="$(pick_bin_dir)"
+    RA="/tmp/td4-dev-a"
+    RB="/tmp/td4-dev-b"
+    rm -rf "$RA" "$RB"
+    trap 'kill "${PA:-}" "${PB:-}" 2>/dev/null || true; rm -rf "$RA" "$RB"' EXIT INT TERM
+    "$BIN/twindeskd" --root "$RA" --bind 127.0.0.1:0 --discovery-port 0 &
+    PA=$!
+    "$BIN/twindeskd" --root "$RB" --bind 127.0.0.1:0 --discovery-port 0 &
+    PB=$!
+    wait_sock "$RA/run/control.sock"
+    wait_sock "$RB/run/control.sock"
+    SB="$("$BIN/twindesk" --root "$RB" status)"
+    ADDR_B="$(echo "$SB" | awk '/quic/{print $3}')"
+    FP_B="$(echo "$SB" | awk '/fp/{print $3}')"
+    "$BIN/twindesk" --root "$RA" dial "$ADDR_B" "$FP_B"
+    echo "=== Node A ==="
+    "$BIN/twindesk" --root "$RA" status
+    echo "=== Node B ==="
+    "$BIN/twindesk" --root "$RB" status
+    echo "Opening native Wayland twindesk-ui attached to Node A..."
+    "$BIN/twindesk-ui" --root "$RA" || true
+    "$BIN/twindesk" --root "$RA" shutdown || true
+    "$BIN/twindesk" --root "$RB" shutdown || true
+    wait "$PA" "$PB" 2>/dev/null || true
+    ;;
+
+  dev-bridge)
+    PORT="${1:-47880}"
+    BIN="$(pick_bin_dir)"
+    ROOT="/tmp/td4-dev-bridge"
+    rm -rf "$ROOT"
+    trap 'kill "${DPID:-}" 2>/dev/null || true; rm -rf "$ROOT"' EXIT INT TERM
+    "$BIN/twindeskd" --root "$ROOT" --bind 127.0.0.1:0 &
+    DPID=$!
+    wait_sock "$ROOT/run/control.sock"
+    echo "Open http://127.0.0.1:${PORT}/linux/app.html in any browser to test TwinDesk v3 UI on Rust twindeskd!"
+    "$BIN/twindesk-bridge" --root "$ROOT" --v3-root "$V3_ROOT" --bind "127.0.0.1:${PORT}"
+    "$BIN/twindesk" --root "$ROOT" shutdown || true
+    wait "$DPID" 2>/dev/null || true
+    ;;
+
+  parity)
+    "$SCRIPT_DIR/scripts/parity.sh"
+    ;;
+
+  smoke)
+    BIN="$(pick_bin_dir)"
+    RA="/tmp/td4-smoke-a"
+    RB="/tmp/td4-smoke-b"
+    F8="/tmp/td4-smoke-8m.bin"
+    rm -rf "$RA" "$RB" "$F8"
+    trap 'kill "${PA:-}" "${PB:-}" 2>/dev/null || true; rm -rf "$RA" "$RB" "$F8"' EXIT INT TERM
+    "$BIN/twindeskd" --root "$RA" --bind 127.0.0.1:0 --discovery-port 0 >/dev/null 2>&1 &
+    PA=$!
+    "$BIN/twindeskd" --root "$RB" --bind 127.0.0.1:0 --discovery-port 0 >/dev/null 2>&1 &
+    PB=$!
+    wait_sock "$RA/run/control.sock"
+    wait_sock "$RB/run/control.sock"
+
+    SB="$("$BIN/twindesk" --root "$RB" status)"
+    ADDR_B="$(echo "$SB" | awk '/quic/{print $3}')"
+    FP_B="$(echo "$SB" | awk '/fp/{print $3}')"
+    ID_B="$(echo "$SB" | awk '/device_id/{print $3}')"
+
+    "$BIN/twindesk" --root "$RA" dial "$ADDR_B" "$FP_B"
+    dd if=/dev/urandom of="$F8" bs=1M count=8 status=none
+    "$BIN/twindesk" --root "$RA" send-file "$ID_B" "$F8"
+    "$BIN/twindesk" --root "$RA" clip-send "$ID_B" "smoke-check"
+    "$BIN/twindesk" --root "$RA" kvm-move "$ID_B" 12 -8
+    "$BIN/twindesk" --root "$RA" kvm-key "$ID_B" KeyA down
+    "$BIN/twindesk" --root "$RA" displays || true
+    "$BIN/twindesk" --root "$RA" evdev | head -n 4
+    "$BIN/twindesk" --root "$RA" discover
+
+    MOUT="$("$BIN/twindesk" --root "$RA" media-start 60)"
+    echo "$MOUT"
+    MPID="$(echo "$MOUT" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
+    kill -9 "$MPID"
+    sleep 0.15
+    "$BIN/twindesk" --root "$RA" status | grep -E 'media|peers|stack'
+    "$BIN/twindesk-bridge" --root "$RA" --v3-root "$V3_ROOT" --once
+    "$BIN/twindesk-ui" --root "$RA" --once || true
+    "$BIN/twindesk-ui" --root "$RA" --tray --once || true
+
+    echo "Node A RSS: $(awk '/VmRSS/{print $2" "$3}' "/proc/$PA/status")"
+    "$BIN/twindesk" --root "$RA" shutdown
+    "$BIN/twindesk" --root "$RB" shutdown
+    wait "$PA" "$PB"
+    trap - EXIT
+    rm -rf "$RA" "$RB" "$F8"
+    echo "SMOKE OK"
+    ;;
+
+  release)
+    rm -rf "$CARGO_TARGET_DIR/debug"
+    cargo build --release --locked --bins
+    ls -lh "$CARGO_TARGET_DIR/release/"{twindeskd,twindesk,twindesk-ui,twindesk-sysd,twindesk-media,twindesk-bridge}
+    du -ch "$CARGO_TARGET_DIR/release/"{twindeskd,twindesk,twindesk-ui,twindesk-sysd,twindesk-media,twindesk-bridge} | tail -n 1
+    ;;
+
+  test)
+    cargo test --workspace --locked
+    ;;
+
+  lint)
+    cargo clippy --workspace --all-targets -- -D warnings
+    ;;
+
+  bench)
+    cargo run --release --locked -p twindesk-proto --example bench_aead
+    ;;
+
+  clean-tmp)
+    rm -rf "$CARGO_TARGET_DIR/debug" /tmp/td4-dev* /tmp/td4-smoke*
+    df -h /tmp /home
+    ;;
+
+  *)
+    echo "Usage: ./dev.sh <dev|dev-pair|dev-bridge [port]|parity|smoke|test|lint|release|bench|clean-tmp>"
+    ;;
+esac

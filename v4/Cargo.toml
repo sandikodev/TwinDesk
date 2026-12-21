@@ -11,6 +11,7 @@ members = [
   "bins/twindesk-sysd",
   "bins/twindesk-media",
   "bins/twindesk-ui",
+  "bins/twindesk-bridge",
 ]
 
 [workspace.package]

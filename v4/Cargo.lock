@@ -1102,6 +1102,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "twindesk-bridge"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "twindesk-core",
+ "twindesk-os",
+]
+
+[[package]]
 name = "twindesk-cli"
 version = "4.0.0-alpha.1"
 dependencies = [

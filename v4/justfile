@@ -1,0 +1,49 @@
+# TwinDesk v4 Developer & Parity Harness
+# Keeps /home clean by defaulting CARGO_TARGET_DIR to tmpfs (/tmp/td4-target).
+
+export CARGO_TARGET_DIR := env_var_or_default("CARGO_TARGET_DIR", "/tmp/td4-target")
+export RUST_LOG := env_var_or_default("RUST_LOG", "info,twindeskd=debug")
+
+default:
+    @just --list
+
+# Run twindeskd + native Wayland UI + StatusNotifierItem tray in isolated /tmp/td4-dev
+dev:
+    ./dev.sh dev
+
+# Launch 2 local QUIC v2 nodes (Node A <-> Node B), auto-dial, and open native Wayland UI
+dev-pair:
+    ./dev.sh dev-pair
+
+# Serve the original TwinDesk v3 HTML/CSS/JS UI directly over Rust twindeskd with live [RUST]/[GAP] parity logs
+dev-bridge port="47880":
+    ./dev.sh dev-bridge {{port}}
+
+# Score v3 preload-app.js IPC methods against Rust v4 twindesk-bridge coverage
+parity:
+    ./scripts/parity.sh
+
+# Fast automated E2E smoke test (2-node QUIC v2, 8 MiB file, KVM, Wayland UI, tray, bridge, media SIGKILL)
+smoke:
+    ./dev.sh smoke
+
+# Run locked workspace unit & integration tests
+test:
+    cargo test --workspace --locked
+
+# Run strict clippy lints (-D warnings)
+lint:
+    cargo clippy --workspace --all-targets -- -D warnings
+
+# Build stripped LTO release binaries and report sizes
+release:
+    ./dev.sh release
+
+# Run zero-alloc ring AEAD micro-benchmark
+bench:
+    cargo run --release --locked -p twindesk-proto --example bench_aead
+
+# Clean temporary build/runtime directories in /tmp to reclaim tmpfs space
+clean-tmp:
+    rm -rf /tmp/td4-target/debug /tmp/td4-dev /tmp/td4-dev-a /tmp/td4-dev-b /tmp/td4-smoke*
+    df -h /tmp /home
