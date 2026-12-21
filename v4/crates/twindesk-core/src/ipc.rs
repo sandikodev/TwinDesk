@@ -30,11 +30,24 @@ pub struct DisplayRect {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvdevInfo {
+    pub path: String,
+    pub name: String,
+    pub has_keyboard: bool,
+    pub has_pointer: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
     ListPeers,
     ListDisplays,
+    ListEvdev,
+    StartMedia {
+        target_fps: u32,
+    },
+    StopMedia,
     SelectPeer {
         device_id: String,
     },
@@ -82,6 +95,8 @@ pub struct DaemonStatus {
     pub received_files: u64,
     pub rx_kvm_moves: u64,
     pub rx_kvm_keys: u64,
+    pub media_running: bool,
+    pub media_pid: Option<u32>,
     pub stack_summary: String,
 }
 
@@ -91,6 +106,15 @@ pub enum IpcResponse {
     Status(DaemonStatus),
     Peers(Vec<ConnectedPeer>),
     Displays(Vec<DisplayRect>),
+    EvdevDevices {
+        devices: Vec<EvdevInfo>,
+        denied: usize,
+    },
+    MediaState {
+        running: bool,
+        pid: Option<u32>,
+        hw_accel: bool,
+    },
     PeerConnected {
         device_id: String,
         name: String,

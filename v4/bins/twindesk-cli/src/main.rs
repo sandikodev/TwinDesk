@@ -29,7 +29,7 @@ async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn st
 }
 
 fn usage() -> &'static str {
-    "Usage: twindesk [--root <dir>] <ping|status|peers|displays|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|notify <summary> <body>|shutdown>"
+    "Usage: twindesk [--root <dir>] <ping|status|peers|displays|evdev|media-start [fps]|media-stop|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|notify <summary> <body>|shutdown>"
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -55,6 +55,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("status") | None => IpcRequest::GetStatus,
         Some("peers") => IpcRequest::ListPeers,
         Some("displays") => IpcRequest::ListDisplays,
+        Some("evdev") => IpcRequest::ListEvdev,
+        Some("media-start") => IpcRequest::StartMedia {
+            target_fps: rest
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(60),
+        },
+        Some("media-stop") => IpcRequest::StopMedia,
         Some("clip-read") => IpcRequest::ReadClipboard,
         Some("dial") if rest.len() >= 3 => IpcRequest::DialPeer {
             addr: rest[1].clone(),
@@ -102,6 +110,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  peers     : {}", s.peer_count);
             println!("  rx_files  : {}", s.received_files);
             println!("  rx_kvm    : {} moves, {} keys", s.rx_kvm_moves, s.rx_kvm_keys);
+            if s.media_running {
+                println!(
+                    "  media     : running (pid {})",
+                    s.media_pid.map_or_else(|| "?".into(), |p| p.to_string())
+                );
+            } else {
+                println!("  media     : stopped");
+            }
             if let Some(c) = s.last_clip_preview {
                 println!("  clipboard : {c}");
             }
@@ -127,6 +143,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     d.y,
                     if d.primary { " (primary)" } else { "" }
                 );
+            }
+        }
+        IpcResponse::EvdevDevices { devices, denied } => {
+            if devices.is_empty() {
+                println!("No readable evdev devices (permission denied: {denied}).");
+            } else {
+                for d in devices {
+                    let mut kinds = Vec::new();
+                    if d.has_keyboard {
+                        kinds.push("kbd");
+                    }
+                    if d.has_pointer {
+                        kinds.push("ptr");
+                    }
+                    println!("{} [{}]: {}", d.path, kinds.join("+"), d.name);
+                }
+                if denied > 0 {
+                    println!("(skipped {denied} unreadable /dev/input/event* nodes)");
+                }
+            }
+        }
+        IpcResponse::MediaState {
+            running,
+            pid,
+            hw_accel,
+        } => {
+            if running {
+                println!(
+                    "media: running pid={} hw_accel={hw_accel}",
+                    pid.map_or_else(|| "?".into(), |p| p.to_string())
+                );
+            } else {
+                println!("media: stopped");
             }
         }
         IpcResponse::PeerConnected { device_id, name } => {

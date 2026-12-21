@@ -10,6 +10,8 @@ pub mod linux_dbus;
 #[cfg(target_os = "linux")]
 pub mod linux_evdev;
 #[cfg(target_os = "linux")]
+pub mod linux_portal;
+#[cfg(target_os = "linux")]
 pub mod linux_uinput;
 #[cfg(target_os = "linux")]
 pub mod linux_wayland;

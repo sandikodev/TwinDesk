@@ -6,22 +6,26 @@ use std::env;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{info, warn};
 use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
 use twindesk_core::ipc::{
-    DaemonStatus, DisplayRect, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame, encode_frame,
+    DaemonStatus, DisplayRect, EvdevInfo, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame,
+    encode_frame,
 };
 use twindesk_core::peer_manager::{ConnectedPeer, PeerManager};
 use twindesk_core::xdg::AppPaths;
+use twindesk_media::{MediaCommand, MediaEvent, VideoCodec};
 use twindesk_net::identity::NodeIdentity;
 use twindesk_net::quic::{
     Connection, Endpoint, Incoming, RecvStream, SendStream, bind_endpoint, dial_pinned,
@@ -38,6 +42,157 @@ struct ActivePeerLink {
     control_tx: Arc<Mutex<SendStream>>,
 }
 
+struct MediaSupervisor {
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    hw_accel: bool,
+}
+
+impl MediaSupervisor {
+    fn new() -> Self {
+        Self {
+            child: None,
+            stdin: None,
+            stdout: None,
+            hw_accel: false,
+        }
+    }
+
+    fn resolve_media_bin() -> PathBuf {
+        if let Ok(exe) = env::current_exe() {
+            let sibling = exe.with_file_name("twindesk-media");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+        let libexec = PathBuf::from("/usr/libexec/twindesk/twindesk-media");
+        if libexec.is_file() {
+            return libexec;
+        }
+        PathBuf::from("twindesk-media")
+    }
+
+    /// Reaps an exited/crashed media worker so `twindeskd` stays healthy and reports true liveness.
+    fn refresh_liveness(&mut self) -> (bool, Option<u32>) {
+        if let Some(child) = self.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    warn!(?status, "twindesk-media worker exited; twindeskd unaffected");
+                    self.child = None;
+                    self.stdin = None;
+                    self.stdout = None;
+                    self.hw_accel = false;
+                    (false, None)
+                }
+                Ok(None) => (true, child.id()),
+                Err(e) => {
+                    warn!(error = %e, "failed checking twindesk-media liveness");
+                    self.child = None;
+                    self.stdin = None;
+                    self.stdout = None;
+                    self.hw_accel = false;
+                    (false, None)
+                }
+            }
+        } else {
+            (false, None)
+        }
+    }
+
+    async fn read_event(stdout: &mut ChildStdout) -> Result<MediaEvent, String> {
+        let mut len_buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(3), stdout.read_exact(&mut len_buf))
+            .await
+            .map_err(|_| "media worker timed out".to_string())?
+            .map_err(|e| format!("media stdout read failed: {e}"))?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > 256 * 1024 {
+            return Err("media event frame exceeds limit".into());
+        }
+        let mut body = vec![0u8; len];
+        tokio::time::timeout(Duration::from_secs(3), stdout.read_exact(&mut body))
+            .await
+            .map_err(|_| "media worker body timed out".to_string())?
+            .map_err(|e| format!("media stdout body failed: {e}"))?;
+        postcard::from_bytes(&body).map_err(|e| format!("media decode failed: {e}"))
+    }
+
+    async fn write_command(stdin: &mut ChildStdin, cmd: &MediaCommand) -> Result<(), String> {
+        let body = postcard::to_allocvec(cmd).map_err(|e| format!("media encode failed: {e}"))?;
+        stdin
+            .write_all(&(body.len() as u32).to_be_bytes())
+            .await
+            .map_err(|e| format!("media stdin write failed: {e}"))?;
+        stdin
+            .write_all(&body)
+            .await
+            .map_err(|e| format!("media stdin body failed: {e}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| format!("media stdin flush failed: {e}"))
+    }
+
+    async fn start(&mut self, target_fps: u32) -> Result<(u32, bool), String> {
+        let (running, _) = self.refresh_liveness();
+        if !running {
+            let bin = Self::resolve_media_bin();
+            let mut child = Command::new(&bin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
+            let stdin = child.stdin.take().ok_or("missing media stdin")?;
+            let mut stdout = child.stdout.take().ok_or("missing media stdout")?;
+
+            let ready = Self::read_event(&mut stdout).await?;
+            match ready {
+                MediaEvent::Ready { hw_accel } => self.hw_accel = hw_accel,
+                MediaEvent::Fault(msg) => {
+                    let _ = child.kill().await;
+                    return Err(format!("media worker fault on startup: {msg}"));
+                }
+                _ => {}
+            }
+            self.child = Some(child);
+            self.stdin = Some(stdin);
+            self.stdout = Some(stdout);
+        }
+
+        let cmd = MediaCommand::StartScreenCapture {
+            target_fps,
+            codec: VideoCodec::H264,
+            restore_token: None,
+        };
+        if let (Some(stdin), Some(stdout)) = (self.stdin.as_mut(), self.stdout.as_mut()) {
+            Self::write_command(stdin, &cmd).await?;
+            match Self::read_event(stdout).await? {
+                MediaEvent::Ready { hw_accel } => self.hw_accel = hw_accel,
+                MediaEvent::Fault(msg) => return Err(msg),
+                MediaEvent::FrameEncoded { .. } => {}
+            }
+        }
+        let pid = self.child.as_ref().and_then(Child::id).unwrap_or(0);
+        Ok((pid, self.hw_accel))
+    }
+
+    async fn stop(&mut self) {
+        if let Some(stdin) = self.stdin.as_mut() {
+            let _ = Self::write_command(stdin, &MediaCommand::StopScreenCapture).await;
+        }
+        self.stdin = None;
+        self.stdout = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        self.hw_accel = false;
+    }
+}
+
 struct DaemonState {
     paths: AppPaths,
     config: Config,
@@ -48,6 +203,7 @@ struct DaemonState {
     peers: RwLock<PeerManager>,
     links: RwLock<HashMap<String, ActivePeerLink>>,
     clipboard: RwLock<ClipboardEngine>,
+    media: Mutex<MediaSupervisor>,
     next_transfer_id: AtomicU64,
     next_clip_seq: AtomicU64,
     next_kvm_seq: AtomicU64,
@@ -142,6 +298,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         peers: RwLock::new(peers),
         links: RwLock::new(HashMap::new()),
         clipboard: RwLock::new(ClipboardEngine::new()),
+        media: Mutex::new(MediaSupervisor::new()),
         next_transfer_id: AtomicU64::new(1),
         next_clip_seq: AtomicU64::new(1),
         next_kvm_seq: AtomicU64::new(1),
@@ -231,6 +388,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    state.media.lock().await.stop().await;
     endpoint.close(0u32.into(), b"shutdown");
     let _ = quic_task.await;
     let _ = ipc_task.await;
@@ -464,6 +622,7 @@ async fn handle_ipc_client(
                 .await
                 .current_text()
                 .map(|s| s.chars().take(64).collect());
+            let (media_running, media_pid) = state.media.lock().await.refresh_liveness();
             IpcResponse::Status(DaemonStatus {
                 version: env!("CARGO_PKG_VERSION").into(),
                 device_id: state.config.device_id.clone(),
@@ -477,6 +636,8 @@ async fn handle_ipc_client(
                 received_files: state.received_files.load(Ordering::Relaxed),
                 rx_kvm_moves: state.rx_kvm_moves.load(Ordering::Relaxed),
                 rx_kvm_keys: state.rx_kvm_keys.load(Ordering::Relaxed),
+                media_running,
+                media_pid,
                 stack_summary: state.stack_summary.clone(),
             })
         }
@@ -506,6 +667,47 @@ async fn handle_ipc_client(
             }
             #[cfg(not(target_os = "linux"))]
             IpcResponse::Displays(Vec::new())
+        }
+        IpcRequest::ListEvdev => {
+            #[cfg(target_os = "linux")]
+            match tokio::task::spawn_blocking(twindesk_os::linux_evdev::probe_evdev_devices).await {
+                Ok((list, denied)) => IpcResponse::EvdevDevices {
+                    devices: list
+                        .into_iter()
+                        .map(|d| EvdevInfo {
+                            path: d.path.display().to_string(),
+                            name: d.name,
+                            has_keyboard: d.has_keyboard,
+                            has_pointer: d.has_pointer,
+                        })
+                        .collect(),
+                    denied,
+                },
+                Err(e) => IpcResponse::Error(e.to_string()),
+            }
+            #[cfg(not(target_os = "linux"))]
+            IpcResponse::EvdevDevices {
+                devices: Vec::new(),
+                denied: 0,
+            }
+        }
+        IpcRequest::StartMedia { target_fps } => {
+            match state.media.lock().await.start(target_fps).await {
+                Ok((pid, hw_accel)) => IpcResponse::MediaState {
+                    running: true,
+                    pid: Some(pid),
+                    hw_accel,
+                },
+                Err(e) => IpcResponse::Error(e),
+            }
+        }
+        IpcRequest::StopMedia => {
+            state.media.lock().await.stop().await;
+            IpcResponse::MediaState {
+                running: false,
+                pid: None,
+                hw_accel: false,
+            }
         }
         IpcRequest::SelectPeer { device_id } => {
             if state.peers.write().await.select(&device_id) {

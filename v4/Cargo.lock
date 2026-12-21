@@ -1200,6 +1200,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "twindesk-ui"
+version = "4.0.0-alpha.1"
+dependencies = [
+ "libc",
+ "tokio",
+ "twindesk-core",
+ "twindesk-os",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
 name = "twindeskd"
 version = "4.0.0-alpha.1"
 dependencies = [
@@ -1209,6 +1221,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "twindesk-core",
+ "twindesk-media",
  "twindesk-net",
  "twindesk-os",
  "twindesk-proto",

@@ -1,6 +1,7 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
 //! Isolated media worker IPC contract & shared-memory ring layout.
-//! Architectural invariant: `twindesk-media` is NEVER linked into `twindeskd` so GPU/codec crashes
+//! Architectural invariant: heavy GPU/VA-API/PipeWire/codec code stays strictly inside the
+//! sandboxed `twindesk-media` child process (never linked into `twindeskd`), so media crashes
 //! cannot kill KVM, file transfers, or expose TLS keys.
 
 use serde::{Deserialize, Serialize};

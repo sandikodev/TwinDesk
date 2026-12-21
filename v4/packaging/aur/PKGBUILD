@@ -35,6 +35,7 @@ package() {
   # FHS executables (strict 0755, root:root — never world-writable /opt)
   install -Dm755 target/release/twindeskd "$pkgdir/usr/bin/twindeskd"
   install -Dm755 target/release/twindesk "$pkgdir/usr/bin/twindesk"
+  install -Dm755 target/release/twindesk-ui "$pkgdir/usr/bin/twindesk-ui"
   install -Dm755 target/release/twindesk-sysd "$pkgdir/usr/libexec/twindesk/twindesk-sysd"
   install -Dm755 target/release/twindesk-media "$pkgdir/usr/libexec/twindesk/twindesk-media"
 

@@ -36,3 +36,12 @@ cargo run --release -p twindesk-proto --example bench_aead
 | **Local Control IPC** | Localhost HTTP / Electron IPC | `0600` Unix socket (`SO_PEERCRED` UID check) + binary `postcard` |
 | **Filesystem Standards** | Legacy single-folder userData under `~/.config`, `/opt/TwinDesk` with `0666`/`0777` modes | Strict XDG (`0700`/`0600`) + FHS `/usr/{bin,libexec,lib,share}` (`0755`/`0644`) |
 | **Wire Compatibility** | v1 WSS/TCP + `tdfast` UDP (missing `TYPE.PAD = 5` in Rust) | QUIC v2 (UDP `47800`) + `v1-compat` golden-vector verified (`TYPE.PAD = 5` included) |
+| **Desktop UI Footprint** | Always-on Electron renderer + Chromium GPU process | On-demand native Wayland `twindesk-ui` (`xdg_shell` + `wl_shm`, **0 MiB RSS when closed**) |
+| **Media Fault Isolation** | In-process WebRTC/Electron crashes kill KVM & transfers | Sandboxed `twindesk-media` child (`PR_SET_DUMPABLE=0` + `PR_SET_NO_NEW_PRIVS=1`); verified `SIGKILL` survival in `twindeskd` |
+
+## 3. Phase 4 Live Host Verification (Arch Linux + SwayFX Wayland)
+
+- **Workspace Tests & Lint**: `15/15` `cargo test --workspace` passing (including `shared/test/inputlane-vectors.json` golden vectors, QUIC v2 4 MiB streaming SHA-256 transfer, `linux_portal` `ScreenCast` `persist_mode=2` restore token); `0` warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
+- **Native Wayland UI (`twindesk-ui --once`)**: Connected directly to SwayFX (`xdg_wm_base` + `wl_shm` via `memfd_create`), committed a live `520×280` (`582,400` B) ARGB8888 frame over binary `0600` Unix IPC without Electron, Chromium, or WebKitGTK.
+- **Process-Isolated Media Supervisor**: `twindesk media-start 60` spawned `twindesk-media` (`hw_accel=true`), `kill -9 <media_pid>` terminated the worker, and `twindeskd` (`VmRSS: 17.0 MiB` debug, 6 threads) continued serving IPC/QUIC uninterrupted, reported `media: stopped`, and respawned cleanly on the next `media-start`.
+- **Pure-Rust Linux Input Probe (`twindesk evdev`)**: Enumerated live `/dev/input/event*` keyboards & pointers via `EVIOCGNAME`/`EVIOCGBIT` ioctls with zero `evtest` or C helper subprocesses.

@@ -10,6 +10,7 @@ members = [
   "bins/twindesk-cli",
   "bins/twindesk-sysd",
   "bins/twindesk-media",
+  "bins/twindesk-ui",
 ]
 
 [workspace.package]
@@ -30,7 +31,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.44", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util", "fs"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal", "io-util", "fs", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"

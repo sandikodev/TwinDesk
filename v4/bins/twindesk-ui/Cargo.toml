@@ -1,0 +1,16 @@
+[package]
+name = "twindesk-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-GC on-demand native Wayland status dashboard & StatusNotifierItem tray (zero Electron/WebKitGTK)."
+
+[dependencies]
+libc.workspace = true
+tokio.workspace = true
+twindesk-core.workspace = true
+twindesk-os.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client.workspace = true
+wayland-protocols.workspace = true

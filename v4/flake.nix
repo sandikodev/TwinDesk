@@ -20,6 +20,7 @@
           buildInputs = [ pkgs.wayland pkgs.dbus ];
 
           postInstall = ''
+            # twindeskd, twindesk, and twindesk-ui remain in $out/bin; privileged/sandboxed helpers live in libexec
             mkdir -p $out/libexec/twindesk \
               $out/lib/systemd/user \
               $out/lib/systemd/system \
