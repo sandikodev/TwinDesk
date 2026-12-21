@@ -8,7 +8,11 @@ pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod linux_dbus;
 #[cfg(target_os = "linux")]
+pub mod linux_uinput;
+#[cfg(target_os = "linux")]
 pub mod linux_wayland;
+#[cfg(target_os = "linux")]
+pub mod linux_x11;
 
 #[cfg(not(target_os = "linux"))]
 pub mod stub;

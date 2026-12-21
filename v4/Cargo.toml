@@ -35,6 +35,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+x11rb = { version = "0.13", default-features = false, features = ["randr", "xtest"] }
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 zeroize = { version = "1.8", features = ["derive"] }
 

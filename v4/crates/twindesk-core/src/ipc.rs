@@ -50,6 +50,16 @@ pub enum IpcRequest {
         peer_id: String,
         text: String,
     },
+    KvmMove {
+        peer_id: String,
+        dx: i32,
+        dy: i32,
+    },
+    KvmKey {
+        peer_id: String,
+        code: String,
+        down: bool,
+    },
     ReadClipboard,
     Notify {
         summary: String,
@@ -70,6 +80,8 @@ pub struct DaemonStatus {
     pub peer_count: usize,
     pub last_clip_preview: Option<String>,
     pub received_files: u64,
+    pub rx_kvm_moves: u64,
+    pub rx_kvm_keys: u64,
     pub stack_summary: String,
 }
 

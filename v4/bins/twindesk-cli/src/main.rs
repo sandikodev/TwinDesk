@@ -29,7 +29,7 @@ async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn st
 }
 
 fn usage() -> &'static str {
-    "Usage: twindesk [--root <dir>] <ping|status|peers|displays|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id> <text>|notify <summary> <body>|shutdown>"
+    "Usage: twindesk [--root <dir>] <ping|status|peers|displays|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|notify <summary> <body>|shutdown>"
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -68,6 +68,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             peer_id: rest[1].clone(),
             text: rest[2..].join(" "),
         },
+        Some("kvm-move") if rest.len() >= 4 => IpcRequest::KvmMove {
+            peer_id: rest[1].clone(),
+            dx: rest[2].parse()?,
+            dy: rest[3].parse()?,
+        },
+        Some("kvm-key") if rest.len() >= 3 => IpcRequest::KvmKey {
+            peer_id: rest[1].clone(),
+            code: rest[2].clone(),
+            down: rest.get(3).map(String::as_str) != Some("up"),
+        },
         Some("notify") if rest.len() >= 3 => IpcRequest::Notify {
             summary: rest[1].clone(),
             body: rest[2..].join(" "),
@@ -91,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  kvm       : {:?}", s.kvm_phase);
             println!("  peers     : {}", s.peer_count);
             println!("  rx_files  : {}", s.received_files);
+            println!("  rx_kvm    : {} moves, {} keys", s.rx_kvm_moves, s.rx_kvm_keys);
             if let Some(c) = s.last_clip_preview {
                 println!("  clipboard : {c}");
             }

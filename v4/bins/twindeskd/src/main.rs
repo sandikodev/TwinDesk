@@ -25,12 +25,13 @@ use twindesk_core::xdg::AppPaths;
 use twindesk_net::identity::NodeIdentity;
 use twindesk_net::quic::{
     Connection, Endpoint, Incoming, RecvStream, SendStream, bind_endpoint, dial_pinned,
-    recv_control, send_control,
+    recv_control, recv_datagram, send_control, send_datagram,
 };
 use twindesk_net::transfer::{recv_file_stream, send_file_stream};
 use twindesk_proto::PROTOCOL_V2;
+use twindesk_proto::ring::AtomicMoveCoalescer;
 use twindesk_proto::sas::hex_encode;
-use twindesk_proto::v2::{Capabilities, ControlMsg, OsKind, PoolStamp};
+use twindesk_proto::v2::{Capabilities, ControlMsg, Datagram, OsKind, PoolStamp};
 
 struct ActivePeerLink {
     conn: Connection,
@@ -49,7 +50,11 @@ struct DaemonState {
     clipboard: RwLock<ClipboardEngine>,
     next_transfer_id: AtomicU64,
     next_clip_seq: AtomicU64,
+    next_kvm_seq: AtomicU64,
     received_files: AtomicU64,
+    rx_kvm_moves: AtomicU64,
+    rx_kvm_keys: AtomicU64,
+    kvm_coalescer: AtomicMoveCoalescer,
 }
 
 fn random_device_id() -> String {
@@ -139,7 +144,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         clipboard: RwLock::new(ClipboardEngine::new()),
         next_transfer_id: AtomicU64::new(1),
         next_clip_seq: AtomicU64::new(1),
+        next_kvm_seq: AtomicU64::new(1),
         received_files: AtomicU64::new(0),
+        rx_kvm_moves: AtomicU64::new(0),
+        rx_kvm_keys: AtomicU64::new(0),
+        kvm_coalescer: AtomicMoveCoalescer::new(),
     });
 
     let sock_path = paths.control_socket();
@@ -258,12 +267,30 @@ fn spawn_peer_loops(
                         info!(peer = %pid_ctrl, bytes = text.len(), "received clipboard text");
                     }
                 }
+                ControlMsg::KeyEvent { es, down, code } => {
+                    st_ctrl.rx_kvm_keys.fetch_add(1, Ordering::Relaxed);
+                    info!(peer = %pid_ctrl, es, down, code = %code, "received KVM key event");
+                }
                 _ => {}
             }
         }
         let _ = conn_ctrl.close_reason();
         st_ctrl.links.write().await.remove(&pid_ctrl);
         st_ctrl.peers.write().await.disconnect(&pid_ctrl);
+    });
+
+    // Unreliable QUIC v2 datagram receive loop (zero-HoL mouse moves, gamepad, audio).
+    let st_dg = Arc::clone(&state);
+    let pid_dg = peer_id.clone();
+    let conn_dg = conn.clone();
+    tokio::spawn(async move {
+        while let Ok(dg) = recv_datagram(&conn_dg).await {
+            if let Datagram::Move { cx, cy, .. } = dg {
+                st_dg.rx_kvm_moves.fetch_add(1, Ordering::Relaxed);
+                st_dg.kvm_coalescer.add(cx, cy);
+            }
+        }
+        let _ = pid_dg;
     });
 
     // Unidirectional QUIC file receive loop.
@@ -448,14 +475,19 @@ async fn handle_ipc_client(
                 peer_count: pm.peers().len(),
                 last_clip_preview: clip,
                 received_files: state.received_files.load(Ordering::Relaxed),
+                rx_kvm_moves: state.rx_kvm_moves.load(Ordering::Relaxed),
+                rx_kvm_keys: state.rx_kvm_keys.load(Ordering::Relaxed),
                 stack_summary: state.stack_summary.clone(),
             })
         }
         IpcRequest::ListPeers => IpcResponse::Peers(state.peers.read().await.peers()),
         IpcRequest::ListDisplays => {
             #[cfg(target_os = "linux")]
-            match tokio::task::spawn_blocking(twindesk_os::linux_wayland::list_wayland_displays)
-                .await
+            match tokio::task::spawn_blocking(|| {
+                twindesk_os::linux_wayland::list_wayland_displays()
+                    .or_else(|_| twindesk_os::linux_x11::list_x11_displays())
+            })
+            .await
             {
                 Ok(Ok(list)) => IpcResponse::Displays(
                     list.into_iter()
@@ -525,6 +557,49 @@ async fn handle_ipc_client(
                             hops: 0,
                         }),
                     };
+                    match send_control(&mut *control_tx.lock().await, &msg).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error(e.to_string()),
+                    }
+                }
+                None => IpcResponse::Error(format!("peer {peer_id} is not connected")),
+            }
+        }
+        IpcRequest::KvmMove { peer_id, dx, dy } => {
+            let conn = state.links.read().await.get(&peer_id).map(|l| l.conn.clone());
+            match conn {
+                Some(c) => {
+                    let mn = state.next_kvm_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                    let dg = Datagram::Move {
+                        route: 1,
+                        mn,
+                        es: 0,
+                        cx: f64::from(dx),
+                        cy: f64::from(dy),
+                    };
+                    match send_datagram(&c, &dg) {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error(e.to_string()),
+                    }
+                }
+                None => IpcResponse::Error(format!("peer {peer_id} is not connected")),
+            }
+        }
+        IpcRequest::KvmKey {
+            peer_id,
+            code,
+            down,
+        } => {
+            let tx = state
+                .links
+                .read()
+                .await
+                .get(&peer_id)
+                .map(|l| Arc::clone(&l.control_tx));
+            match tx {
+                Some(control_tx) => {
+                    let es = state.next_kvm_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                    let msg = ControlMsg::KeyEvent { es, down, code };
                     match send_control(&mut *control_tx.lock().await, &msg).await {
                         Ok(()) => IpcResponse::Ok,
                         Err(e) => IpcResponse::Error(e.to_string()),
