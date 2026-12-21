@@ -4,6 +4,7 @@
 pub mod kvm;
 pub mod lane;
 pub mod mesh;
+pub mod ring;
 pub mod sas;
 pub mod v2;
 

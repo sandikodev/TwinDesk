@@ -12,4 +12,7 @@ thiserror.workspace = true
 twindesk-proto.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+wayland-client.workspace = true
+wayland-protocols.workspace = true
+wayland-protocols-wlr.workspace = true
 zbus.workspace = true

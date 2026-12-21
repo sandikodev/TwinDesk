@@ -79,3 +79,28 @@ pub async fn probe_session_bus() -> PortalCapabilities {
         notifications_server,
     }
 }
+
+/// Sends a native desktop notification directly via `org.freedesktop.Notifications.Notify` (`zbus`).
+/// Replaces spawning up to 20 long-lived `notify-send --wait` subprocesses (`shared/linuxnotify.js`).
+pub async fn send_notification(app_name: &str, summary: &str, body: &str) -> Result<u32, String> {
+    let conn = Connection::session()
+        .await
+        .map_err(|e| format!("session D-Bus unavailable: {e}"))?;
+    let actions: Vec<&str> = Vec::new();
+    let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
+        std::collections::HashMap::new();
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "Notify",
+            &(app_name, 0u32, "", summary, body, actions, hints, 5000i32),
+        )
+        .await
+        .map_err(|e| format!("D-Bus Notify failed: {e}"))?;
+    reply
+        .body()
+        .deserialize::<u32>()
+        .map_err(|e| format!("invalid Notify reply: {e}"))
+}

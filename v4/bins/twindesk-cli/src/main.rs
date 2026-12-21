@@ -28,17 +28,20 @@ async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn st
     Ok(decode_frame(&body)?)
 }
 
+fn usage() -> &'static str {
+    "Usage: twindesk [--root <dir>] <ping|status|peers|displays|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id> <text>|notify <summary> <body>|shutdown>"
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1);
     let mut root = None;
-    let mut cmd = None;
+    let mut rest = Vec::new();
     while let Some(a) = args.next() {
-        if a == "--root" {
+        if a == "--root" && rest.is_empty() {
             root = args.next().map(PathBuf::from);
         } else {
-            cmd = Some(a);
-            break;
+            rest.push(a);
         }
     }
     let paths = match root {
@@ -47,14 +50,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let sock = paths.control_socket();
 
-    let req = match cmd.as_deref() {
+    let req = match rest.first().map(String::as_str) {
         Some("ping") => IpcRequest::Ping,
         Some("status") | None => IpcRequest::GetStatus,
         Some("peers") => IpcRequest::ListPeers,
+        Some("displays") => IpcRequest::ListDisplays,
+        Some("clip-read") => IpcRequest::ReadClipboard,
+        Some("dial") if rest.len() >= 3 => IpcRequest::DialPeer {
+            addr: rest[1].clone(),
+            fingerprint: rest[2].clone(),
+        },
+        Some("send-file") if rest.len() >= 3 => IpcRequest::SendFile {
+            peer_id: rest[1].clone(),
+            path: rest[2].clone(),
+        },
+        Some("clip-send") if rest.len() >= 3 => IpcRequest::SendClipboard {
+            peer_id: rest[1].clone(),
+            text: rest[2..].join(" "),
+        },
+        Some("notify") if rest.len() >= 3 => IpcRequest::Notify {
+            summary: rest[1].clone(),
+            body: rest[2..].join(" "),
+        },
         Some("shutdown") => IpcRequest::Shutdown,
-        Some(other) => {
-            eprintln!("Usage: twindesk [--root <dir>] <ping|status|peers|shutdown>");
-            return Err(format!("unknown command: {other}").into());
+        _ => {
+            eprintln!("{}", usage());
+            return Err("invalid arguments".into());
         }
     };
 
@@ -69,6 +90,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("  mode      : {:?}", s.mode);
             println!("  kvm       : {:?}", s.kvm_phase);
             println!("  peers     : {}", s.peer_count);
+            println!("  rx_files  : {}", s.received_files);
+            if let Some(c) = s.last_clip_preview {
+                println!("  clipboard : {c}");
+            }
             println!("  stack     : {}", s.stack_summary);
         }
         IpcResponse::Peers(list) => {
@@ -80,6 +105,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        IpcResponse::Displays(list) => {
+            for d in list {
+                println!(
+                    "{}: {}x{}+{}+{}{}",
+                    d.name,
+                    d.width,
+                    d.height,
+                    d.x,
+                    d.y,
+                    if d.primary { " (primary)" } else { "" }
+                );
+            }
+        }
+        IpcResponse::PeerConnected { device_id, name } => {
+            println!("connected: {name} ({device_id})");
+        }
+        IpcResponse::FileSent {
+            bytes,
+            sha256_hex,
+            elapsed_ms,
+        } => {
+            let mbps = if elapsed_ms > 0 {
+                (bytes as f64 / (1024.0 * 1024.0)) / (elapsed_ms as f64 / 1000.0)
+            } else {
+                0.0
+            };
+            println!("sent {bytes} bytes in {elapsed_ms} ms ({mbps:.1} MiB/s) sha256={sha256_hex}");
+        }
+        IpcResponse::ClipboardText(txt) => match txt {
+            Some(t) => println!("{t}"),
+            None => println!("(clipboard empty or non-text)"),
+        },
+        IpcResponse::Notified { id } => println!("notified id={id}"),
         IpcResponse::Ok => println!("ok"),
         IpcResponse::Error(e) => return Err(e.into()),
     }

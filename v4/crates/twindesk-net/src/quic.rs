@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig};
-pub use quinn::Incoming;
+use quinn::{ClientConfig, ServerConfig, TransportConfig};
+pub use quinn::{Connection, Endpoint, Incoming, RecvStream, SendStream};
 use thiserror::Error;
 use twindesk_proto::ALPN_V2;
 use twindesk_proto::v2::{

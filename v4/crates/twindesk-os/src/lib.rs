@@ -7,6 +7,8 @@ pub mod traits;
 pub mod linux;
 #[cfg(target_os = "linux")]
 pub mod linux_dbus;
+#[cfg(target_os = "linux")]
+pub mod linux_wayland;
 
 #[cfg(not(target_os = "linux"))]
 pub mod stub;

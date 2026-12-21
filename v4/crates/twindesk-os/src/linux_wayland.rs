@@ -1,0 +1,350 @@
+// TwinDesk v4 — GPL-3.0-only, see LICENSE.
+//! Pure-Rust native Wayland display enumeration (`wl_output` + `xdg_output_v1`)
+//! and clipboard reader (`zwlr_data_control_v1`).
+//! Replaces `swaymsg`, `hyprctl`, `xrandr`, `wl-paste`, `qdbus` (120 KiB argv cap), and `x11clip.js`.
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+
+use wayland_client::protocol::{wl_output, wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, QueueHandle, delegate_noop};
+use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zxdg_output_v1};
+use wayland_protocols_wlr::data_control::v1::client::{
+    zwlr_data_control_device_v1, zwlr_data_control_manager_v1, zwlr_data_control_offer_v1,
+};
+
+use crate::traits::{DisplayInfo, OsError};
+
+const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
+
+// ---- Native Wayland Display Enumeration (wl_output + zxdg_output_v1) ----
+
+#[derive(Default)]
+struct OutputAcc {
+    name: String,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    logical_x: Option<i32>,
+    logical_y: Option<i32>,
+    logical_w: Option<i32>,
+    logical_h: Option<i32>,
+}
+
+struct DisplayState {
+    xdg_mgr: Option<zxdg_output_manager_v1::ZxdgOutputManagerV1>,
+    outputs: HashMap<u32, (wl_output::WlOutput, OutputAcc)>,
+    xdg_to_global: HashMap<wayland_client::backend::ObjectId, u32>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for DisplayState {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            if interface == "wl_output" {
+                let out: wl_output::WlOutput = reg.bind(name, version.min(4), qh, name);
+                state.outputs.insert(name, (out, OutputAcc::default()));
+            } else if interface == "zxdg_output_manager_v1" {
+                let mgr: zxdg_output_manager_v1::ZxdgOutputManagerV1 =
+                    reg.bind(name, version.min(3), qh, ());
+                state.xdg_mgr = Some(mgr);
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, u32> for DisplayState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        global_id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some((_, acc)) = state.outputs.get_mut(global_id) else {
+            return;
+        };
+        match event {
+            wl_output::Event::Geometry { x, y, .. } => {
+                acc.x = x;
+                acc.y = y;
+            }
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } => {
+                if matches!(flags, wayland_client::WEnum::Value(f) if f.contains(wl_output::Mode::Current))
+                {
+                    acc.width = width;
+                    acc.height = height;
+                }
+            }
+            wl_output::Event::Name { name } => acc.name = name,
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zxdg_output_v1::ZxdgOutputV1, u32> for DisplayState {
+    fn event(
+        state: &mut Self,
+        _: &zxdg_output_v1::ZxdgOutputV1,
+        event: zxdg_output_v1::Event,
+        global_id: &u32,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let Some((_, acc)) = state.outputs.get_mut(global_id) else {
+            return;
+        };
+        match event {
+            zxdg_output_v1::Event::LogicalPosition { x, y } => {
+                acc.logical_x = Some(x);
+                acc.logical_y = Some(y);
+            }
+            zxdg_output_v1::Event::LogicalSize { width, height } => {
+                acc.logical_w = Some(width);
+                acc.logical_h = Some(height);
+            }
+            zxdg_output_v1::Event::Name { name } if acc.name.is_empty() => acc.name = name,
+            _ => {}
+        }
+    }
+}
+
+delegate_noop!(DisplayState: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
+
+/// Queries live logical monitor geometry directly from the Wayland compositor.
+/// Works across Sway, Hyprland, GNOME, KDE, River, LabWC, COSMIC, Niri, and FreeBSD Wayland.
+pub fn list_wayland_displays() -> Result<Vec<DisplayInfo>, OsError> {
+    let conn =
+        Connection::connect_to_env().map_err(|e| OsError::Unavailable(format!("wayland: {e}")))?;
+    let mut queue = conn.new_event_queue::<DisplayState>();
+    let qh = queue.handle();
+    let display = conn.display();
+    let _reg = display.get_registry(&qh, ());
+
+    let mut state = DisplayState {
+        xdg_mgr: None,
+        outputs: HashMap::new(),
+        xdg_to_global: HashMap::new(),
+    };
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+
+    let mut xdg_objs = Vec::new();
+    if let Some(ref mgr) = state.xdg_mgr {
+        for (&gid, (out, _)) in &state.outputs {
+            let xo = mgr.get_xdg_output(out, &qh, gid);
+            state
+                .xdg_to_global
+                .insert(wayland_client::Proxy::id(&xo), gid);
+            xdg_objs.push(xo);
+        }
+    }
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+    drop(xdg_objs);
+
+    let mut list: Vec<DisplayInfo> = state
+        .outputs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (gid, (_, acc)))| DisplayInfo {
+            name: if acc.name.is_empty() {
+                format!("output-{gid}")
+            } else {
+                acc.name
+            },
+            x: acc.logical_x.unwrap_or(acc.x),
+            y: acc.logical_y.unwrap_or(acc.y),
+            width: acc.logical_w.unwrap_or(acc.width).max(0) as u32,
+            height: acc.logical_h.unwrap_or(acc.height).max(0) as u32,
+            primary: idx == 0,
+        })
+        .collect();
+    list.sort_by(|a, b| a.x.cmp(&b.x).then(a.y.cmp(&b.y)).then(a.name.cmp(&b.name)));
+    for (i, d) in list.iter_mut().enumerate() {
+        d.primary = i == 0;
+    }
+    Ok(list)
+}
+
+// ---- Native Wayland Clipboard Read (zwlr_data_control_v1) ----
+
+struct ClipState {
+    seat: Option<wl_seat::WlSeat>,
+    mgr: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
+    offers: HashMap<
+        wayland_client::backend::ObjectId,
+        (
+            zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+            Vec<String>,
+        ),
+    >,
+    selection: Option<wayland_client::backend::ObjectId>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ClipState {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            if interface == "wl_seat" && state.seat.is_none() {
+                state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+            } else if interface == "zwlr_data_control_manager_v1" && state.mgr.is_none() {
+                state.mgr = Some(reg.bind(name, version.min(2), qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for ClipState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                let oid = wayland_client::Proxy::id(&id);
+                state.offers.insert(oid, (id, Vec::new()));
+            }
+            zwlr_data_control_device_v1::Event::Selection { id } => {
+                state.selection = id.map(|o| wayland_client::Proxy::id(&o));
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(ClipState, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()> for ClipState {
+    fn event(
+        state: &mut Self,
+        offer: &zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
+            && let Some((_, mimes)) = state.offers.get_mut(&wayland_client::Proxy::id(offer))
+        {
+            mimes.push(mime_type);
+        }
+    }
+}
+
+delegate_noop!(ClipState: ignore wl_seat::WlSeat);
+delegate_noop!(ClipState: ignore zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
+
+fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), OsError> {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element i32 array; `O_CLOEXEC` prevents FD leaks to children.
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    if rc != 0 {
+        return Err(OsError::Platform(std::io::Error::last_os_error().to_string()));
+    }
+    // SAFETY: `pipe2` succeeded and returned two newly opened owned file descriptors.
+    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+}
+
+/// Reads current UTF-8 text clipboard natively via `zwlr_data_control_v1` (no `wl-paste`, no 120 KiB cap).
+pub fn read_wayland_clipboard_text() -> Result<Option<String>, OsError> {
+    let conn =
+        Connection::connect_to_env().map_err(|e| OsError::Unavailable(format!("wayland: {e}")))?;
+    let mut queue = conn.new_event_queue::<ClipState>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    let mut state = ClipState {
+        seat: None,
+        mgr: None,
+        offers: HashMap::new(),
+        selection: None,
+    };
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+
+    let (Some(seat), Some(mgr)) = (state.seat.clone(), state.mgr.clone()) else {
+        return Err(OsError::Unavailable(
+            "compositor does not expose zwlr_data_control_manager_v1".into(),
+        ));
+    };
+    let _dev = mgr.get_data_device(&seat, &qh, ());
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+
+    let Some(sel_id) = state.selection else {
+        return Ok(None);
+    };
+    let Some((offer, mimes)) = state.offers.get(&sel_id) else {
+        return Ok(None);
+    };
+    let chosen = [
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+    ]
+    .into_iter()
+    .find(|want| mimes.iter().any(|m| m == want));
+    let Some(mime) = chosen else {
+        return Ok(None);
+    };
+
+    let (read_fd, write_fd) = make_cloexec_pipe()?;
+    offer.receive(mime.to_string(), write_fd.as_fd());
+    conn.flush()
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+    drop(write_fd); // close our write end so reader sees EOF when source finishes
+
+    let mut file = File::from(read_fd);
+    let mut buf = Vec::new();
+    let mut limited = (&mut file).take((MAX_CLIP_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+    if buf.len() > MAX_CLIP_BYTES {
+        buf.truncate(MAX_CLIP_BYTES);
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}

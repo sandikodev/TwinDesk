@@ -1,0 +1,13 @@
+[package]
+name = "twindesk-sysd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tiny static Linux Polkit-gated privileged helper replacing 15x pkexec sh -c and root Electron."
+
+[dependencies]
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+twindesk-os.workspace = true
+zbus.workspace = true

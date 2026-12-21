@@ -1,0 +1,21 @@
+[Unit]
+Description=TwinDesk v4 Privileged System Helper (Polkit FD-passing, zero sh)
+After=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.twindesk.System1
+ExecStart=/usr/libexec/twindesk/twindesk-sysd
+Restart=on-failure
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+PrivateNetwork=yes
+NoNewPrivileges=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=CAP_DAC_OVERRIDE
+DeviceAllow=/dev/uinput rw
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target

@@ -9,7 +9,7 @@ use twindesk_proto::kvm::KvmPhase;
 use crate::config::SessionMode;
 use crate::peer_manager::ConnectedPeer;
 
-pub const MAX_IPC_FRAME: usize = 1024 * 1024;
+pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -20,11 +20,41 @@ pub enum IpcError {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayRect {
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
     ListPeers,
-    SelectPeer { device_id: String },
+    ListDisplays,
+    SelectPeer {
+        device_id: String,
+    },
+    DialPeer {
+        addr: String,
+        fingerprint: String,
+    },
+    SendFile {
+        peer_id: String,
+        path: String,
+    },
+    SendClipboard {
+        peer_id: String,
+        text: String,
+    },
+    ReadClipboard,
+    Notify {
+        summary: String,
+        body: String,
+    },
     Shutdown,
 }
 
@@ -38,6 +68,8 @@ pub struct DaemonStatus {
     pub mode: SessionMode,
     pub kvm_phase: KvmPhase,
     pub peer_count: usize,
+    pub last_clip_preview: Option<String>,
+    pub received_files: u64,
     pub stack_summary: String,
 }
 
@@ -46,6 +78,20 @@ pub enum IpcResponse {
     Pong,
     Status(DaemonStatus),
     Peers(Vec<ConnectedPeer>),
+    Displays(Vec<DisplayRect>),
+    PeerConnected {
+        device_id: String,
+        name: String,
+    },
+    FileSent {
+        bytes: u64,
+        sha256_hex: String,
+        elapsed_ms: u64,
+    },
+    ClipboardText(Option<String>),
+    Notified {
+        id: u32,
+    },
     Ok,
     Error(String),
 }

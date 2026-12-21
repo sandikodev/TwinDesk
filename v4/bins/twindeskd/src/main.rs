@@ -1,35 +1,55 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
 //! Zero-GC headless TwinDesk v4 core daemon (`twindeskd`).
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{Mutex, RwLock, watch};
 use tracing::{info, warn};
+use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
 use twindesk_core::ipc::{
-    DaemonStatus, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame, encode_frame,
+    DaemonStatus, DisplayRect, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame, encode_frame,
 };
 use twindesk_core::peer_manager::{ConnectedPeer, PeerManager};
 use twindesk_core::xdg::AppPaths;
 use twindesk_net::identity::NodeIdentity;
-use twindesk_net::quic::{Incoming, bind_endpoint, recv_control, send_control};
+use twindesk_net::quic::{
+    Connection, Endpoint, Incoming, RecvStream, SendStream, bind_endpoint, dial_pinned,
+    recv_control, send_control,
+};
+use twindesk_net::transfer::{recv_file_stream, send_file_stream};
 use twindesk_proto::PROTOCOL_V2;
 use twindesk_proto::sas::hex_encode;
-use twindesk_proto::v2::{Capabilities, ControlMsg, OsKind};
+use twindesk_proto::v2::{Capabilities, ControlMsg, OsKind, PoolStamp};
+
+struct ActivePeerLink {
+    conn: Connection,
+    control_tx: Arc<Mutex<SendStream>>,
+}
 
 struct DaemonState {
+    paths: AppPaths,
     config: Config,
     identity: NodeIdentity,
+    endpoint: Endpoint,
     listen_addr: SocketAddr,
     stack_summary: String,
     peers: RwLock<PeerManager>,
+    links: RwLock<HashMap<String, ActivePeerLink>>,
+    clipboard: RwLock<ClipboardEngine>,
+    next_transfer_id: AtomicU64,
+    next_clip_seq: AtomicU64,
+    received_files: AtomicU64,
 }
 
 fn random_device_id() -> String {
@@ -65,6 +85,16 @@ fn parse_args() -> (Option<PathBuf>, Option<SocketAddr>) {
     (root, bind)
 }
 
+fn our_caps() -> Capabilities {
+    Capabilities {
+        quic_v2: true,
+        mesh: true,
+        gamepad_udp: true,
+        raw_binary_clip: true,
+        crossing_modifier_v1: true,
+    }
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     twindesk_os::harden_process();
@@ -98,11 +128,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peers = PeerManager::new(config.mode, config.edges.clone());
 
     let state = Arc::new(DaemonState {
+        paths: paths.clone(),
         config,
         identity,
+        endpoint: endpoint.clone(),
         listen_addr,
         stack_summary,
         peers: RwLock::new(peers),
+        links: RwLock::new(HashMap::new()),
+        clipboard: RwLock::new(ClipboardEngine::new()),
+        next_transfer_id: AtomicU64::new(1),
+        next_clip_seq: AtomicU64::new(1),
+        received_files: AtomicU64::new(0),
     });
 
     let sock_path = paths.control_socket();
@@ -140,8 +177,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let Some(inc) = incoming else { break };
                     let st = Arc::clone(&quic_state);
                     tokio::spawn(async move {
-                        if let Err(e) = handle_quic_peer(inc, st).await {
-                            warn!(error = %e, "quic peer session ended");
+                        if let Err(e) = handle_inbound_quic_peer(inc, st).await {
+                            warn!(error = %e, "inbound quic peer session ended");
                         }
                     });
                 }
@@ -193,7 +230,65 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn handle_quic_peer(
+fn spawn_peer_loops(
+    peer_id: String,
+    conn: Connection,
+    control_rx: RecvStream,
+    state: Arc<DaemonState>,
+) {
+    // Control message receive loop.
+    let st_ctrl = Arc::clone(&state);
+    let pid_ctrl = peer_id.clone();
+    let conn_ctrl = conn.clone();
+    tokio::spawn(async move {
+        let mut rx = control_rx;
+        while let Ok(msg) = recv_control(&mut rx).await {
+            match msg {
+                ControlMsg::Ping { nonce } => {
+                    if let Some(link) = st_ctrl.links.read().await.get(&pid_ctrl) {
+                        let _ = send_control(&mut *link.control_tx.lock().await, &ControlMsg::Pong { nonce }).await;
+                    }
+                }
+                ControlMsg::ClipText { text, stamp } => {
+                    let allow = match &stamp {
+                        Some(s) => !st_ctrl.peers.write().await.fanout_clipboard(Some(&pid_ctrl), s).is_empty() || st_ctrl.peers.read().await.peers().len() == 1,
+                        None => true,
+                    };
+                    if allow && st_ctrl.clipboard.write().await.accept_text(text.clone()) {
+                        info!(peer = %pid_ctrl, bytes = text.len(), "received clipboard text");
+                    }
+                }
+                _ => {}
+            }
+        }
+        let _ = conn_ctrl.close_reason();
+        st_ctrl.links.write().await.remove(&pid_ctrl);
+        st_ctrl.peers.write().await.disconnect(&pid_ctrl);
+    });
+
+    // Unidirectional QUIC file receive loop.
+    let st_uni = Arc::clone(&state);
+    let pid_uni = peer_id;
+    let recv_dir = state.paths.cache_dir.join("received");
+    tokio::spawn(async move {
+        while let Ok(uni) = conn.accept_uni().await {
+            let dir = recv_dir.clone();
+            let st = Arc::clone(&st_uni);
+            let pid = pid_uni.clone();
+            tokio::spawn(async move {
+                match recv_file_stream(uni, &dir).await {
+                    Ok(rcpt) => {
+                        st.received_files.fetch_add(1, Ordering::Relaxed);
+                        info!(peer = %pid, path = %rcpt.path.display(), bytes = rcpt.bytes, "received verified QUIC file");
+                    }
+                    Err(e) => warn!(peer = %pid, error = %e, "file stream receive failed"),
+                }
+            });
+        }
+    });
+}
+
+async fn handle_inbound_quic_peer(
     incoming: Incoming,
     state: Arc<DaemonState>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -212,7 +307,7 @@ async fn handle_quic_peer(
 
     let peer = ConnectedPeer {
         device_id: device_id.clone(),
-        name,
+        name: name.clone(),
         os,
         protocol,
         caps,
@@ -227,20 +322,85 @@ async fn handle_quic_peer(
             device_id: state.config.device_id.clone(),
             name: state.config.device_name.clone(),
             os: OsKind::Linux,
-            caps: Capabilities {
-                quic_v2: true,
-                mesh: true,
-                gamepad_udp: true,
-                raw_binary_clip: true,
-                crossing_modifier_v1: true,
-            },
+            caps: our_caps(),
         },
     )
     .await?;
 
-    conn.closed().await;
-    state.peers.write().await.disconnect(&device_id);
+    state.links.write().await.insert(
+        device_id.clone(),
+        ActivePeerLink {
+            conn: conn.clone(),
+            control_tx: Arc::new(Mutex::new(tx)),
+        },
+    );
+    info!(peer = %device_id, name = %name, "accepted QUIC v2 peer");
+    spawn_peer_loops(device_id, conn, rx, state);
     Ok(())
+}
+
+async fn dial_outbound_peer(
+    addr_str: &str,
+    fingerprint: &str,
+    state: &Arc<DaemonState>,
+) -> Result<(String, String), String> {
+    let addr: SocketAddr = addr_str.parse().map_err(|e| format!("bad addr: {e}"))?;
+    let conn = dial_pinned(&state.endpoint, addr, fingerprint)
+        .await
+        .map_err(|e| format!("dial failed: {e}"))?;
+    let (mut tx, mut rx) = conn
+        .open_bi()
+        .await
+        .map_err(|e| format!("open_bi failed: {e}"))?;
+    send_control(
+        &mut tx,
+        &ControlMsg::Hello {
+            protocol: PROTOCOL_V2,
+            device_id: state.config.device_id.clone(),
+            name: state.config.device_name.clone(),
+            os: OsKind::Linux,
+            caps: our_caps(),
+        },
+    )
+    .await
+    .map_err(|e| format!("send hello failed: {e}"))?;
+
+    let ControlMsg::Welcome {
+        protocol,
+        device_id,
+        name,
+        os,
+        caps,
+    } = recv_control(&mut rx)
+        .await
+        .map_err(|e| format!("recv welcome failed: {e}"))?
+    else {
+        return Err("peer did not reply with Welcome".into());
+    };
+
+    state
+        .peers
+        .write()
+        .await
+        .connect(ConnectedPeer {
+            device_id: device_id.clone(),
+            name: name.clone(),
+            os,
+            protocol,
+            caps,
+            idle: false,
+        })
+        .map_err(|e| e.to_string())?;
+
+    state.links.write().await.insert(
+        device_id.clone(),
+        ActivePeerLink {
+            conn: conn.clone(),
+            control_tx: Arc::new(Mutex::new(tx)),
+        },
+    );
+    spawn_peer_loops(device_id.clone(), conn, rx, Arc::clone(state));
+    Ok((device_id, name))
 }
 
 async fn handle_ipc_client(
@@ -271,6 +431,12 @@ async fn handle_ipc_client(
         IpcRequest::Ping => IpcResponse::Pong,
         IpcRequest::GetStatus => {
             let pm = state.peers.read().await;
+            let clip = state
+                .clipboard
+                .read()
+                .await
+                .current_text()
+                .map(|s| s.chars().take(64).collect());
             IpcResponse::Status(DaemonStatus {
                 version: env!("CARGO_PKG_VERSION").into(),
                 device_id: state.config.device_id.clone(),
@@ -280,15 +446,117 @@ async fn handle_ipc_client(
                 mode: pm.mode(),
                 kvm_phase: pm.kvm_phase().clone(),
                 peer_count: pm.peers().len(),
+                last_clip_preview: clip,
+                received_files: state.received_files.load(Ordering::Relaxed),
                 stack_summary: state.stack_summary.clone(),
             })
         }
         IpcRequest::ListPeers => IpcResponse::Peers(state.peers.read().await.peers()),
+        IpcRequest::ListDisplays => {
+            #[cfg(target_os = "linux")]
+            match tokio::task::spawn_blocking(twindesk_os::linux_wayland::list_wayland_displays)
+                .await
+            {
+                Ok(Ok(list)) => IpcResponse::Displays(
+                    list.into_iter()
+                        .map(|d| DisplayRect {
+                            name: d.name,
+                            x: d.x,
+                            y: d.y,
+                            width: d.width,
+                            height: d.height,
+                            primary: d.primary,
+                        })
+                        .collect(),
+                ),
+                Ok(Err(e)) => IpcResponse::Error(e.to_string()),
+                Err(e) => IpcResponse::Error(e.to_string()),
+            }
+            #[cfg(not(target_os = "linux"))]
+            IpcResponse::Displays(Vec::new())
+        }
         IpcRequest::SelectPeer { device_id } => {
             if state.peers.write().await.select(&device_id) {
                 IpcResponse::Ok
             } else {
                 IpcResponse::Error(format!("unknown peer {device_id}"))
+            }
+        }
+        IpcRequest::DialPeer { addr, fingerprint } => {
+            match dial_outbound_peer(&addr, &fingerprint, &state).await {
+                Ok((device_id, name)) => IpcResponse::PeerConnected { device_id, name },
+                Err(e) => IpcResponse::Error(e),
+            }
+        }
+        IpcRequest::SendFile { peer_id, path } => {
+            let conn = state.links.read().await.get(&peer_id).map(|l| l.conn.clone());
+            match conn {
+                Some(c) => {
+                    let tid = state.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+                    let t0 = Instant::now();
+                    match send_file_stream(&c, tid, Path::new(&path)).await {
+                        Ok(rcpt) => IpcResponse::FileSent {
+                            bytes: rcpt.bytes,
+                            sha256_hex: hex_encode(&rcpt.sha256),
+                            elapsed_ms: t0.elapsed().as_millis() as u64,
+                        },
+                        Err(e) => IpcResponse::Error(e.to_string()),
+                    }
+                }
+                None => IpcResponse::Error(format!("peer {peer_id} is not connected")),
+            }
+        }
+        IpcRequest::SendClipboard { peer_id, text } => {
+            let tx = state
+                .links
+                .read()
+                .await
+                .get(&peer_id)
+                .map(|l| Arc::clone(&l.control_tx));
+            match tx {
+                Some(control_tx) => {
+                    let seq = state.next_clip_seq.fetch_add(1, Ordering::Relaxed);
+                    state.clipboard.write().await.accept_text(text.clone());
+                    let msg = ControlMsg::ClipText {
+                        text,
+                        stamp: Some(PoolStamp {
+                            origin: state.config.device_id.clone(),
+                            seq,
+                            hops: 0,
+                        }),
+                    };
+                    match send_control(&mut *control_tx.lock().await, &msg).await {
+                        Ok(()) => IpcResponse::Ok,
+                        Err(e) => IpcResponse::Error(e.to_string()),
+                    }
+                }
+                None => IpcResponse::Error(format!("peer {peer_id} is not connected")),
+            }
+        }
+        IpcRequest::ReadClipboard => {
+            #[cfg(target_os = "linux")]
+            match tokio::task::spawn_blocking(
+                twindesk_os::linux_wayland::read_wayland_clipboard_text,
+            )
+            .await
+            {
+                Ok(Ok(txt)) => IpcResponse::ClipboardText(txt),
+                Ok(Err(e)) => IpcResponse::Error(e.to_string()),
+                Err(e) => IpcResponse::Error(e.to_string()),
+            }
+            #[cfg(not(target_os = "linux"))]
+            IpcResponse::ClipboardText(None)
+        }
+        IpcRequest::Notify { summary, body } => {
+            #[cfg(target_os = "linux")]
+            match twindesk_os::linux_dbus::send_notification("TwinDesk", &summary, &body).await {
+                Ok(id) => IpcResponse::Notified { id },
+                Err(e) => IpcResponse::Error(e),
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (summary, body);
+                IpcResponse::Error("notifications not implemented on this OS yet".into())
             }
         }
         IpcRequest::Shutdown => {
