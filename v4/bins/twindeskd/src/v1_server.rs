@@ -17,8 +17,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
-use tracing::{info, warn};
-use twindesk_core::ipc::{NotifItem, PendingPairInfo, PhoneInfo};
+use tracing::{debug, info, warn};
+use twindesk_core::ipc::{HubEvent, NotifItem, PendingPairInfo, PhoneInfo};
 use twindesk_core::paired::now_unix_ms;
 use twindesk_net::discovery::wire_os_name;
 use twindesk_net::v1_wss::{ServerConfig, TlsStream, WsStream, b64_decode, tls_server_config};
@@ -102,7 +102,11 @@ pub async fn run_v1_wss_server(
                         let cfg = Arc::clone(&tls_cfg);
                         tokio::spawn(async move {
                             if let Err(e) = handle_v1_client(tcp, peer_addr, cfg, st).await {
-                                info!(peer = %peer_addr, reason = %e, "v1 WSS client ended");
+                                if e == "EOF during TLS handshake" {
+                                    debug!(peer = %peer_addr, "v1 TCP reachability probe closed");
+                                } else {
+                                    info!(peer = %peer_addr, reason = %e, "v1 WSS client ended");
+                                }
                             }
                         });
                     }
@@ -229,6 +233,7 @@ async fn handle_v1_client(
 
     let session_gen = state.phone_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if is_phone {
+        *state.hub_state_json.write().await = None;
         *state.phone.write().await = Some(PhoneInfo {
             id: client_id.clone(),
             name: client_name.clone(),
@@ -238,10 +243,12 @@ async fn handle_v1_client(
             battery: None,
             charging: false,
             connected: true,
+            colors: Vec::new(),
+            wallpaper: None,
         });
     }
 
-    // Enable 2-way clipboard, notifications, and file sync immediately (honest policies only!).
+    // Enable 2-way clipboard, notifications, file sync, and PhoneHub immediately.
     ws.send_json(&json!({
         "t": "pair.sync",
         "all": {
@@ -255,10 +262,22 @@ async fn handle_v1_client(
         .await?;
     ws.send_json(&json!({"t": "notif.policy", "accept": true, "rich": false}))
         .await?;
+    if is_phone {
+        ws.send_json(&json!({
+            "t": "hub.policy",
+            "calls": true,
+            "messages": true,
+            "media": true,
+            "files": true,
+            "bt": false
+        }))
+        .await?;
+    }
     send_host_dev_state(&mut ws).await?;
 
-    // Phase 3: Cancel-safe active v1 session loop (real `last_rx` watchdog, batch tracking).
+    // Phase 3: Cancel-safe active v1 session loop (real `last_rx` watchdog, batch tracking, PhoneHub).
     let mut clip_rx = state.clip_broadcast.subscribe();
+    let mut phone_tx_rx = state.phone_json_tx.subscribe();
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_rx = Instant::now();
     let mut in_flight: HashMap<String, InFlightFile> = HashMap::new();
@@ -282,6 +301,13 @@ async fn handle_v1_client(
             clip = clip_rx.recv() => {
                 if let Ok(text) = clip
                     && let Err(e) = ws.send_json(&json!({"t": "clip", "text": text})).await
+                {
+                    break Err(e);
+                }
+            }
+            raw_out = phone_tx_rx.recv(), if is_phone => {
+                if let Ok(payload) = raw_out
+                    && let Err(e) = ws.send_text(&payload).await
                 {
                     break Err(e);
                 }
@@ -315,6 +341,34 @@ async fn handle_v1_client(
                             if let Some(c) = msg["charging"].as_bool() {
                                 p.charging = c;
                             }
+                            if let Some(cols) = msg["colors"].as_array() {
+                                p.colors = cols
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .take(4)
+                                    .map(str::to_string)
+                                    .collect();
+                            }
+                            if let Some(w) = msg["wallpaper"].as_str()
+                                && w.starts_with("data:image/")
+                                && w.len() <= 2 * 1024 * 1024
+                            {
+                                p.wallpaper = Some(w.to_string());
+                            }
+                        }
+                    }
+                    "hub.state" => {
+                        *state.hub_state_json.write().await = Some(raw);
+                    }
+                    "call.done" | "call.log" | "contacts" | "sms.threads" | "sms.thread"
+                    | "sms.part" | "sms.sent" | "sms.new" | "media.list" | "media.thumb"
+                    | "media.view" | "media.delete" | "media.albums" | "fs.list" | "fs.done" => {
+                        let seq = state.hub_event_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        let mut ring = state.hub_events.write().await;
+                        ring.push(HubEvent { seq, json: raw });
+                        if ring.len() > 64 {
+                            let excess = ring.len() - 64;
+                            ring.drain(..excess);
                         }
                     }
                     "dev.state" => {
@@ -478,6 +532,7 @@ async fn handle_v1_client(
 
     // Only clear connected state if no newer session replaced us!
     if is_phone && state.phone_session_gen.load(Ordering::SeqCst) == session_gen {
+        *state.hub_state_json.write().await = None;
         let mut ph = state.phone.write().await;
         if let Some(ref mut p) = *ph
             && p.id == client_id

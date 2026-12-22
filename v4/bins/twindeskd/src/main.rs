@@ -22,8 +22,9 @@ use tracing::{info, warn};
 use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
 use twindesk_core::ipc::{
-    DaemonStatus, DiscoveredPeer, DisplayRect, EvdevInfo, IpcRequest, IpcResponse, MAX_IPC_FRAME,
-    NotifItem, PairedPeerInfo, PendingPairInfo, PhoneInfo, decode_frame, encode_frame,
+    DaemonStatus, DiscoveredPeer, DisplayRect, EvdevInfo, HubEvent, IpcRequest, IpcResponse,
+    MAX_IPC_FRAME, NotifItem, PairedPeerInfo, PendingPairInfo, PhoneInfo, decode_frame,
+    encode_frame,
 };
 use twindesk_core::paired::{PairedStore, QrTicket, now_unix_ms};
 use twindesk_core::peer_manager::{ConnectedPeer, PeerManager};
@@ -216,6 +217,10 @@ pub(crate) struct DaemonState {
     pub pair_decision_tx: Mutex<Option<oneshot::Sender<bool>>>,
     pub phone: RwLock<Option<PhoneInfo>>,
     pub phone_session_gen: AtomicU64,
+    pub hub_state_json: RwLock<Option<String>>,
+    pub hub_events: RwLock<Vec<HubEvent>>,
+    pub hub_event_seq: AtomicU64,
+    pub phone_json_tx: broadcast::Sender<String>,
     pub notifs: RwLock<Vec<NotifItem>>,
     pub clipboard: RwLock<ClipboardEngine>,
     pub clip_broadcast: broadcast::Sender<String>,
@@ -354,6 +359,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let peers = PeerManager::new(config.mode, config.edges.clone());
     let paired = PairedStore::load(paths.paired_file());
     let (clip_broadcast, _) = broadcast::channel(32);
+    let (phone_json_tx, _) = broadcast::channel(64);
 
     #[cfg(target_os = "linux")]
     let uinput = if cli.inject_input {
@@ -392,6 +398,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pair_decision_tx: Mutex::new(None),
         phone: RwLock::new(None),
         phone_session_gen: AtomicU64::new(0),
+        hub_state_json: RwLock::new(None),
+        hub_events: RwLock::new(Vec::new()),
+        hub_event_seq: AtomicU64::new(0),
+        phone_json_tx,
         notifs: RwLock::new(Vec::new()),
         clipboard: RwLock::new(ClipboardEngine::new()),
         clip_broadcast,
@@ -845,6 +855,7 @@ async fn handle_ipc_client(
             };
             let (media_running, media_pid) = state.media.lock().await.refresh_liveness();
             let phone = state.phone.read().await.clone();
+            let hub_state_json = state.hub_state_json.read().await.clone();
             let lan_addrs = twindesk_os::lan_ipv4_strings();
             let discovery_ok = state.discovery_ok.load(Ordering::Relaxed);
             let discovery_error = state.discovery_error.read().await.clone();
@@ -862,6 +873,7 @@ async fn handle_ipc_client(
                 kvm_phase: pm.kvm_phase().clone(),
                 peer_count: pm.peers().len() + usize::from(phone.as_ref().is_some_and(|p| p.connected)),
                 phone,
+                hub_state_json,
                 last_clip_preview: clip,
                 clip_history,
                 received_files: state.received_files.load(Ordering::Relaxed),
@@ -1011,6 +1023,52 @@ async fn handle_ipc_client(
             } else {
                 IpcResponse::Error(format!("paired device {id} not found"))
             }
+        }
+        IpcRequest::InvitePeer { device_id } => {
+            let target_ip = state
+                .discovered
+                .read()
+                .await
+                .get(&device_id)
+                .map(|(_, ip, _)| *ip);
+            if let Some(ip) = target_ip {
+                let invite = serde_json::json!({
+                    "t": "invite",
+                    "v": 1,
+                    "id": state.config.device_id,
+                    "name": state.config.device_name,
+                    "os": twindesk_net::discovery::wire_os_name(),
+                    "port": state.v1_wss_addr.port(),
+                    "fp": state.identity.fingerprint,
+                })
+                .to_string();
+                let dst = SocketAddr::new(ip, twindesk_proto::DISCOVERY_PORT);
+                tokio::spawn(async move {
+                    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await {
+                        let _ = sock.send_to(invite.as_bytes(), dst).await;
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        let _ = sock.send_to(invite.as_bytes(), dst).await;
+                    }
+                });
+                IpcResponse::Ok
+            } else {
+                IpcResponse::Error(format!("peer {device_id} not in nearby discovery"))
+            }
+        }
+        IpcRequest::PhoneSendJson { json } => {
+            let _ = state.phone_json_tx.send(json);
+            IpcResponse::Ok
+        }
+        IpcRequest::PollHubEvents { after_seq } => {
+            let list = state
+                .hub_events
+                .read()
+                .await
+                .iter()
+                .filter(|ev| ev.seq > after_seq)
+                .cloned()
+                .collect();
+            IpcResponse::HubEvents(list)
         }
         IpcRequest::ListNotifs => IpcResponse::Notifs(state.notifs.read().await.clone()),
         IpcRequest::StartMedia { target_fps } => {

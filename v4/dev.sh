@@ -77,11 +77,23 @@ case "$cmd" in
     ;;
 
   dev-bridge)
-    PORT="${1:-47880}"
+    PORT="47880"
+    FRESH=0
+    for arg in "$@"; do
+      if [ "$arg" = "--fresh" ]; then
+        FRESH=1
+      else
+        PORT="$arg"
+      fi
+    done
     BIN="$(pick_bin_dir)"
     ROOT="/tmp/td4-dev-bridge"
-    rm -rf "$ROOT"
-    trap 'kill "${DPID:-}" 2>/dev/null || true; rm -rf "$ROOT"' EXIT INT TERM
+    if [ "$FRESH" -eq 1 ]; then
+      rm -rf "$ROOT"
+    else
+      rm -f "$ROOT/run/control.sock"
+    fi
+    trap 'kill "${DPID:-}" 2>/dev/null || true' EXIT INT TERM
     if ss -tulnp 2>/dev/null | grep -qE ':47800\b'; then
       echo -e "\033[33m[WARN]\033[0m Port 47800 is already held by another process (likely Electron /opt/TwinDesk/twindesk)!"
       echo -e "       Close TwinDesk v3 first so your phone connects to Rust twindeskd on 47800/47801."
@@ -91,9 +103,9 @@ case "$cmd" in
     wait_sock "$ROOT/run/control.sock"
     "$BIN/twindesk" --root "$ROOT" status
     "$BIN/twindesk" --root "$ROOT" qr
-    echo "Open http://127.0.0.1:${PORT}/linux/app.html in Chrome to test TwinDesk v3 UI + scan QR from your smartphone!"
-    "$BIN/twindesk-bridge" --root "$ROOT" --v3-root "$V3_ROOT" --bind "127.0.0.1:${PORT}"
-    "$BIN/twindesk" --root "$ROOT" shutdown || true
+    echo "Open http://127.0.0.1:${PORT}/linux/app.html in Chrome (paired devices persist in $ROOT; pass --fresh to wipe)."
+    "$BIN/twindesk-bridge" --root "$ROOT" --v3-root "$V3_ROOT" --bind "127.0.0.1:${PORT}" || true
+    [ -S "$ROOT/run/control.sock" ] && "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null 2>&1 || true
     wait "$DPID" 2>/dev/null || true
     ;;
 

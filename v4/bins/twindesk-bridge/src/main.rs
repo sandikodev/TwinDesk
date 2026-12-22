@@ -1,5 +1,5 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 //! Strangler-Fig compatibility bridge (`twindesk-bridge`):
 //! - Serves the existing TwinDesk v3 vanilla HTML/CSS/JS frontend (`linux/` + `shared/`) read-only
 //!   over strict loopback (`127.0.0.1`) while preserving `linux/app.html`'s `default-src 'self'` CSP.
@@ -32,12 +32,18 @@ pub const BACKED_METHODS: &[&str] = &[
     "refreshFound",
     "connectAddress",
     "pair",
+    "pairWith",
+    "connectPhone",
+    "connectGuest",
+    "phoneRetry",
     "respondPair",
     "confirmCode",
     "cancelPair",
     "forget",
     "forgetGuest",
     "disconnect",
+    "hub",
+    "setChats",
     "qrPair",
     "qrShare",
     "wallpaper",
@@ -77,6 +83,10 @@ struct UiPrefs {
     clip_on: bool,
     files_on: bool,
     notifs_on: bool,
+    hub_calls: bool,
+    hub_messages: bool,
+    hub_media: bool,
+    hub_files: bool,
 }
 
 impl Default for UiPrefs {
@@ -92,6 +102,10 @@ impl Default for UiPrefs {
             clip_on: true,
             files_on: true,
             notifs_on: true,
+            hub_calls: true,
+            hub_messages: true,
+            hub_media: true,
+            hub_files: true,
         }
     }
 }
@@ -473,13 +487,13 @@ fn build_v3_state(
             },
             "connecting": Value::Null,
             "held": false,
-            "assets": 0,
+            "assets": usize::from(ph.wallpaper.is_some()),
             "info": {
                 "model": ph.model,
                 "maker": ph.maker,
                 "battery": ph.battery,
                 "charging": ph.charging,
-                "colors": ["#0a84ff"],
+                "colors": if ph.colors.is_empty() { vec!["#0a84ff".to_string()] } else { ph.colors.clone() },
             },
             "settings": {},
         })),
@@ -491,7 +505,35 @@ fn build_v3_state(
         "folders": null,
         "pads": null,
         "drop": null,
-        "hub": { "connected": false },
+        "hub": {
+            "calls": prefs.hub_calls,
+            "messages": prefs.hub_messages,
+            "media": prefs.hub_media,
+            "files": prefs.hub_files,
+            "callAudio": false,
+            "callPause": false,
+            "btDevice": "",
+            "connected": phone_live.is_some(),
+            "name": phone_live.map(|p| p.name.as_str()).unwrap_or(""),
+            "supported": status.hub_state_json.is_some(),
+            "perm": status
+                .hub_state_json
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok()),
+            "call": null,
+            "ended": null,
+            "unread": 0,
+            "muted": false,
+            "audio": null,
+            "canAudio": false,
+            "btSettings": false,
+            "pairWatch": false,
+            "share": null,
+            "tether": null,
+            "phoneNet": null,
+            "shareSheet": false,
+            "backup": null,
+        },
         "net": {
             "transport": if phone_live.is_some() { "v1-wss" } else { "quic-v2" },
             "tailscale": false,
@@ -611,8 +653,84 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
         }
         "qrShare" => json!({ "on": false, "until": 0 }),
         "wallpaper" => Value::Null,
-        "phoneAssets" => json!({ "apk": false, "adb": false }),
+        "phoneAssets" => {
+            let wall = match rpc(&st.sock, &IpcRequest::GetStatus).await {
+                Ok(IpcResponse::Status(s)) => s.phone.and_then(|p| p.wallpaper),
+                _ => None,
+            };
+            json!({ "apk": false, "adb": false, "wallpaper": wall.unwrap_or_default() })
+        }
         "soundSpeakers" => json!({ "ok": true }),
+        "pairWith" | "connectPhone" | "connectGuest" => {
+            let id = args.first().and_then(Value::as_str).unwrap_or("").to_string();
+            push_state = true;
+            if id.is_empty() {
+                json!({ "ok": false })
+            } else {
+                match rpc(&st.sock, &IpcRequest::InvitePeer { device_id: id }).await {
+                    Ok(IpcResponse::Ok) => json!({ "ok": true }),
+                    Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
+                    _ => json!({ "ok": true }),
+                }
+            }
+        }
+        "phoneRetry" | "setChats" => {
+            push_state = true;
+            json!({ "ok": true })
+        }
+        "hub" => {
+            let req = args.first().and_then(Value::as_object);
+            let op = req.and_then(|o| o.get("do")).and_then(Value::as_str).unwrap_or("");
+            match op {
+                "set" => {
+                    let what = req.and_then(|o| o.get("what")).and_then(Value::as_str).unwrap_or("");
+                    let on = req.and_then(|o| o.get("on")).and_then(Value::as_bool).unwrap_or(false);
+                    let policy = {
+                        let mut p = st.prefs.lock().await;
+                        match what {
+                            "calls" => p.hub_calls = on,
+                            "messages" => p.hub_messages = on,
+                            "media" => p.hub_media = on,
+                            "files" => p.hub_files = on,
+                            _ => {}
+                        }
+                        json!({
+                            "t": "hub.policy",
+                            "calls": p.hub_calls,
+                            "messages": p.hub_messages,
+                            "media": p.hub_media,
+                            "files": p.hub_files,
+                            "bt": false,
+                        })
+                        .to_string()
+                    };
+                    let _ = rpc(&st.sock, &IpcRequest::PhoneSendJson { json: policy }).await;
+                    push_state = true;
+                }
+                "ask" => {
+                    if let Some(what) = req.and_then(|o| o.get("what")).and_then(Value::as_str) {
+                        let msg = json!({ "t": "hub.ask", "what": what }).to_string();
+                        let _ = rpc(&st.sock, &IpcRequest::PhoneSendJson { json: msg }).await;
+                    }
+                }
+                "send" => {
+                    if let Some(msg) = req.and_then(|o| o.get("msg")) {
+                        let _ = rpc(
+                            &st.sock,
+                            &IpcRequest::PhoneSendJson {
+                                json: msg.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                "seen" => {
+                    push_state = true;
+                }
+                _ => {}
+            }
+            json!({ "ok": true })
+        }
         "refreshFound" => match rpc(&st.sock, &IpcRequest::ListDiscovered).await {
             Ok(IpcResponse::Discovered(list)) => {
                 push_state = true;
@@ -920,6 +1038,14 @@ const SHIM_JS: &str = r#"// TwinDesk v4 Strangler-Fig Dev Shim (window.macshare 
       }
     } catch (_) {}
   };
+  es.addEventListener('hub', (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      for (const fn of listeners.hub) {
+        try { fn(msg); } catch (e) { console.error('[TwinDesk v4 hub listener]', e); }
+      }
+    } catch (_) {}
+  });
 })();
 "#;
 
@@ -1031,7 +1157,8 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             last_sent = s;
         }
         let mut rx = st.events_tx.subscribe();
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut last_hub_seq = 0u64;
         loop {
             tokio::select! {
                 ev = rx.recv() => {
@@ -1043,6 +1170,13 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
                     }
                 }
                 _ = tick.tick() => {
+                    if let Ok(IpcResponse::HubEvents(evs)) = rpc(&st.sock, &IpcRequest::PollHubEvents { after_seq: last_hub_seq }).await {
+                        for hev in evs {
+                            last_hub_seq = last_hub_seq.max(hev.seq);
+                            let msg = format!("event: hub\ndata: {}\n\n", hev.json);
+                            if stream.write_all(msg.as_bytes()).await.is_err() { return; }
+                        }
+                    }
                     if let Ok(v) = query_v3_state(&st).await {
                         let s = v.to_string();
                         if s != last_sent {
@@ -1202,6 +1336,7 @@ mod tests {
             kvm_phase: KvmPhase::Home,
             peer_count: 0,
             phone: None,
+            hub_state_json: None,
             last_clip_preview: None,
             clip_history: vec![],
             received_files: 0,

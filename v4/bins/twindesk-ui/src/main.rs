@@ -639,6 +639,7 @@ mod tests {
             kvm_phase: KvmPhase::Home,
             peer_count: 1,
             phone: None,
+            hub_state_json: None,
             last_clip_preview: None,
             clip_history: vec![],
             received_files: 2,

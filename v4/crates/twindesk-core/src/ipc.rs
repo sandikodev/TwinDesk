@@ -78,6 +78,14 @@ pub struct PhoneInfo {
     pub battery: Option<u8>,
     pub charging: bool,
     pub connected: bool,
+    pub colors: Vec<String>,
+    pub wallpaper: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubEvent {
+    pub seq: u64,
+    pub json: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +114,15 @@ pub enum IpcRequest {
     ListPaired,
     ForgetPaired {
         id: String,
+    },
+    InvitePeer {
+        device_id: String,
+    },
+    PhoneSendJson {
+        json: String,
+    },
+    PollHubEvents {
+        after_seq: u64,
     },
     ListNotifs,
     StartMedia {
@@ -160,6 +177,7 @@ pub struct DaemonStatus {
     pub kvm_phase: KvmPhase,
     pub peer_count: usize,
     pub phone: Option<PhoneInfo>,
+    pub hub_state_json: Option<String>,
     pub last_clip_preview: Option<String>,
     pub clip_history: Vec<String>,
     pub received_files: u64,
@@ -191,6 +209,7 @@ pub enum IpcResponse {
     PendingPair(Option<PendingPairInfo>),
     PairedList(Vec<PairedPeerInfo>),
     Notifs(Vec<NotifItem>),
+    HubEvents(Vec<HubEvent>),
     MediaState {
         running: bool,
         pid: Option<u32>,

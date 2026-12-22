@@ -236,6 +236,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        IpcResponse::HubEvents(list) => {
+            println!("hub events: {}", list.len());
+        }
         IpcResponse::MediaState {
             running,
             pid,
