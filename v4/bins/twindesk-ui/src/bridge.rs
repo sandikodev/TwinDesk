@@ -1455,7 +1455,7 @@ fn render_shim_js(token: &str) -> String {
     )
 }
 
-const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (GPU DMA-BUF mode keeps full frosted glass parity). */
+const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (GPU DMA-BUF mode preserves full Electron frosted glass & feel). */
 #content {
   scrollbar-gutter: stable;
 }
@@ -1464,7 +1464,26 @@ const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (GPU DMA-
 .page:not([hidden]) .page-body > * {
   animation: none !important;
 }
-/* Pause decorative & infinite idle animations */
+/* Subtle fix for WebKitGTK sticky backdrop-filter clipping across full padding width */
+.glass .page:has(.sections) .page-head {
+  background: rgba(24, 24, 28, 0.25) !important;
+  -webkit-backdrop-filter: blur(24px) saturate(140%) !important;
+  backdrop-filter: blur(24px) saturate(140%) !important;
+}
+"#;
+
+const NATIVE_SW_CSS: &str = r#"/* Software/SHM fallback only (WEBKIT_DISABLE_DMABUF_RENDERER=1 or WEBKIT_DMABUF_RENDERER_FORCE_SHM=1).
+ * Disables expensive CPU backdrop-filter readbacks & idle spinners while preserving dark palette. */
+*, *::before, *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.glass .page:has(.sections) .page-head,
+.glass .updater-banner {
+  background: rgba(24, 24, 28, 0.94) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
 .spin,
 .ios-spin,
 .dot.good,
@@ -1475,7 +1494,6 @@ const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (GPU DMA-
 .dv-tiles.editing .dv-tile {
   animation: none !important;
 }
-/* Eliminate layout/filter/box-shadow hover & press transitions; keep crisp transform-only switch slide */
 .nav-item,
 .nav-item .tile,
 .btn,
@@ -1492,18 +1510,6 @@ const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (GPU DMA-
 .switch::after {
   width: 18px !important;
   transition: transform 0.14s ease-out !important;
-}
-"#;
-
-const NATIVE_SW_CSS: &str = r#"/* Software/SHM fallback only (WEBKIT_DISABLE_DMABUF_RENDERER=1 or WEBKIT_DMABUF_RENDERER_FORCE_SHM=1).
- * Disables expensive CPU backdrop-filter readbacks while preserving the dark palette and layout. */
-*, *::before, *::after {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-.glass .page:has(.sections) .page-head,
-.glass .updater-banner {
-  background: rgba(24, 24, 28, 0.94) !important;
 }
 "#;
 
@@ -1790,7 +1796,11 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
                 let rest = &html[idx + 6..];
                 if let Some(end_head) = rest.find("</head>") {
                     patched.push_str(&rest[..end_head]);
-                    patched.push_str("  <link rel=\"stylesheet\" href=\"/__td4__/native.css\">\n");
+                    // Cache-bust native.css per session so WebKitCache never serves stale rules across rebuilds.
+                    patched.push_str(&format!(
+                        "  <link rel=\"stylesheet\" href=\"/__td4__/native.css?v={}\">\n",
+                        st.session_token
+                    ));
                     patched.push_str(&rest[end_head..]);
                 } else {
                     patched.push_str(rest);

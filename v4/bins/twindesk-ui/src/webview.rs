@@ -233,8 +233,16 @@ pub fn open_native_webview(
         let settings = (api.webkit_web_view_get_settings)(webview);
         if !settings.is_null() {
             (api.webkit_settings_set_enable_developer_extras)(settings, 1);
-            // Crisp instant wheel scrolling avoids compounding frame latency on low-power GPUs.
-            (api.webkit_settings_set_enable_smooth_scrolling)(settings, 0);
+            // Smooth momentum wheel scrolling on GPU DMA-BUF; crisp instant scrolling only on SHM fallback.
+            let sw_render = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER")
+                .ok()
+                .as_deref()
+                == Some("1")
+                || std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM")
+                    .ok()
+                    .as_deref()
+                    == Some("1");
+            (api.webkit_settings_set_enable_smooth_scrolling)(settings, i32::from(!sw_render));
         }
 
         // Match --base (#18181c) to avoid startup color flash before CSS paints.
