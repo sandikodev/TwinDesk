@@ -431,6 +431,84 @@ pub fn spawn_wayland_clipboard_writer(text: String) {
     if text.is_empty() || text.len() > MAX_CLIP_BYTES {
         return;
     }
+    spawn_wayland_clipboard_mime_writer(
+        text.into_bytes(),
+        &[
+            "text/plain;charset=utf-8",
+            "UTF8_STRING",
+            "text/plain",
+            "STRING",
+        ],
+    );
+}
+
+/// Sets a PNG image (≤10 MiB) on the native Wayland clipboard via `zwlr_data_control_source_v1`.
+pub fn spawn_wayland_clipboard_png_writer(png: Vec<u8>) {
+    if png.is_empty() || png.len() > 10 * 1024 * 1024 {
+        return;
+    }
+    spawn_wayland_clipboard_mime_writer(png, &["image/png"]);
+}
+
+/// Reads current `image/png` clipboard payload (≤10 MiB) natively via `zwlr_data_control_v1`.
+pub fn read_wayland_clipboard_png() -> Result<Option<Vec<u8>>, OsError> {
+    const MAX_PNG: usize = 10 * 1024 * 1024;
+    let conn =
+        Connection::connect_to_env().map_err(|e| OsError::Unavailable(format!("wayland: {e}")))?;
+    let mut queue = conn.new_event_queue::<ClipState>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    let mut state = ClipState {
+        seat: None,
+        mgr: None,
+        offers: HashMap::new(),
+        selection: None,
+    };
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+
+    let (Some(seat), Some(mgr)) = (state.seat.clone(), state.mgr.clone()) else {
+        return Err(OsError::Unavailable(
+            "compositor does not expose zwlr_data_control_manager_v1".into(),
+        ));
+    };
+    let _dev = mgr.get_data_device(&seat, &qh, ());
+    queue
+        .roundtrip(&mut state)
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+
+    let Some(sel_id) = state.selection else {
+        return Ok(None);
+    };
+    let Some((offer, mimes)) = state.offers.get(&sel_id) else {
+        return Ok(None);
+    };
+    if !mimes.iter().any(|m| m == "image/png") {
+        return Ok(None);
+    }
+
+    let (read_fd, write_fd) = make_cloexec_pipe()?;
+    offer.receive("image/png".to_string(), write_fd.as_fd());
+    conn.flush()
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+    drop(write_fd);
+
+    let mut file = File::from(read_fd);
+    let mut buf = Vec::new();
+    let mut limited = (&mut file).take((MAX_PNG + 1) as u64);
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| OsError::Platform(e.to_string()))?;
+    if buf.is_empty() || buf.len() > MAX_PNG {
+        return Ok(None);
+    }
+    Ok(Some(buf))
+}
+
+fn spawn_wayland_clipboard_mime_writer(payload: Vec<u8>, mimes: &[&'static str]) {
+    let offered: Vec<String> = mimes.iter().map(|s| (*s).to_string()).collect();
     let _ = std::thread::Builder::new()
         .name("td4-wl-clip".into())
         .spawn(move || {
@@ -444,7 +522,7 @@ pub fn spawn_wayland_clipboard_writer(text: String) {
             let mut state = ClipWriteState {
                 seat: None,
                 mgr: None,
-                payload: text.into_bytes(),
+                payload,
                 cancelled: false,
             };
             if queue.roundtrip(&mut state).is_err() {
@@ -455,13 +533,8 @@ pub fn spawn_wayland_clipboard_writer(text: String) {
             };
             let dev = mgr.get_data_device(&seat, &qh, ());
             let src = mgr.create_data_source(&qh, ());
-            for mime in [
-                "text/plain;charset=utf-8",
-                "UTF8_STRING",
-                "text/plain",
-                "STRING",
-            ] {
-                src.offer(mime.to_string());
+            for mime in offered {
+                src.offer(mime);
             }
             dev.set_selection(Some(&src));
             let _ = conn.flush();

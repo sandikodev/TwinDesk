@@ -29,7 +29,7 @@ async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn st
 }
 
 fn usage() -> &'static str {
-    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|qr|pending|allow|deny|paired|forget <id>|notifs|media-start [fps]|media-stop|clip-read|dial <addr> <fp>|send-file <peer_id> <path>|clip-send <peer_id|*> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|notify <summary> <body>|shutdown>"
+    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|qr|pending|allow|deny|paired|forget <id>|notifs|media-start [fps]|media-stop|clip-read|dial <addr> <fp>|send-file <peer_id|phone> <path>|clip-send <peer_id|*> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|kvm-capture <on|off> [edge] [resistance_px]|notify <summary> <body>|shutdown>"
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -96,6 +96,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             code: rest[2].clone(),
             down: rest.get(3).map(String::as_str) != Some("up"),
         },
+        Some("kvm-capture") if rest.len() >= 2 => IpcRequest::SetKvmConfig {
+            enabled: matches!(rest[1].as_str(), "on" | "true" | "1"),
+            edge: rest.get(2).cloned().unwrap_or_else(|| "right".into()),
+            resistance_px: rest.get(3).and_then(|s| s.parse().ok()).unwrap_or(16),
+            cursor_locked: false,
+        },
         Some("notify") if rest.len() >= 3 => IpcRequest::Notify {
             summary: rest[1].clone(),
             body: rest[2..].join(" "),
@@ -120,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  lan       : {}", s.lan_addrs.join(", "));
             }
             println!("  mode      : {:?}", s.mode);
-            println!("  kvm       : {:?}", s.kvm_phase);
+            println!("  kvm       : {:?} (capture={})", s.kvm_phase, if s.kvm_capture_enabled { "on" } else { "off" });
             println!("  peers     : {}", s.peer_count);
             if let Some(p) = s.phone {
                 let bat = p.battery.map_or_else(|| "?".into(), |b| format!("{b}%"));

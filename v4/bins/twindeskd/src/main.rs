@@ -1,6 +1,7 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
 //! Zero-GC headless TwinDesk v4 core daemon (`twindeskd`).
 
+mod kvm_capture;
 mod v1_server;
 
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket, UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex, RwLock, broadcast, oneshot, watch};
+use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
@@ -221,6 +222,8 @@ pub(crate) struct DaemonState {
     pub hub_events: RwLock<Vec<HubEvent>>,
     pub hub_event_seq: AtomicU64,
     pub phone_json_tx: broadcast::Sender<String>,
+    pub phone_file_tx: mpsc::Sender<v1_server::PhoneFileSendReq>,
+    pub phone_file_rx: Mutex<mpsc::Receiver<v1_server::PhoneFileSendReq>>,
     pub notifs: RwLock<Vec<NotifItem>>,
     pub clipboard: RwLock<ClipboardEngine>,
     pub clip_broadcast: broadcast::Sender<String>,
@@ -234,6 +237,12 @@ pub(crate) struct DaemonState {
     rx_kvm_moves: AtomicU64,
     rx_kvm_keys: AtomicU64,
     kvm_coalescer: AtomicMoveCoalescer,
+    kvm_capture_cfg: Arc<std::sync::Mutex<kvm_capture::KvmCaptureConfig>>,
+    kvm_capture_enabled: Arc<AtomicBool>,
+    has_quic_peer: Arc<AtomicBool>,
+    kvm_capture_started: AtomicBool,
+    kvm_capture_stop: Arc<AtomicBool>,
+    kvm_ev_tx: mpsc::UnboundedSender<kvm_capture::KvmForwardedEvent>,
 }
 
 fn percent_encode(input: &str) -> String {
@@ -268,6 +277,7 @@ struct CliArgs {
     bind: Option<SocketAddr>,
     discovery_port: Option<u16>,
     inject_input: bool,
+    capture_kvm: bool,
 }
 
 fn parse_args() -> CliArgs {
@@ -277,6 +287,7 @@ fn parse_args() -> CliArgs {
         bind: None,
         discovery_port: None,
         inject_input: false,
+        capture_kvm: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -292,6 +303,7 @@ fn parse_args() -> CliArgs {
                 }
             }
             "--inject-input" => out.inject_input = true,
+            "--capture-kvm" => out.capture_kvm = true,
             _ => {}
         }
     }
@@ -360,6 +372,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let paired = PairedStore::load(paths.paired_file());
     let (clip_broadcast, _) = broadcast::channel(32);
     let (phone_json_tx, _) = broadcast::channel(64);
+    let (phone_file_tx, phone_file_rx) = mpsc::channel(8);
+    let (kvm_ev_tx, mut kvm_ev_rx) = mpsc::unbounded_channel();
+    let kvm_capture_cfg = Arc::new(std::sync::Mutex::new(kvm_capture::KvmCaptureConfig {
+        enabled: cli.capture_kvm,
+        ..kvm_capture::KvmCaptureConfig::default()
+    }));
+    let kvm_capture_enabled = Arc::new(AtomicBool::new(cli.capture_kvm));
+    let has_quic_peer = Arc::new(AtomicBool::new(false));
+    let kvm_capture_stop = Arc::new(AtomicBool::new(false));
 
     #[cfg(target_os = "linux")]
     let uinput = if cli.inject_input {
@@ -402,6 +423,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hub_events: RwLock::new(Vec::new()),
         hub_event_seq: AtomicU64::new(0),
         phone_json_tx,
+        phone_file_tx,
+        phone_file_rx: Mutex::new(phone_file_rx),
         notifs: RwLock::new(Vec::new()),
         clipboard: RwLock::new(ClipboardEngine::new()),
         clip_broadcast,
@@ -415,7 +438,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rx_kvm_moves: AtomicU64::new(0),
         rx_kvm_keys: AtomicU64::new(0),
         kvm_coalescer: AtomicMoveCoalescer::new(),
+        kvm_capture_cfg,
+        kvm_capture_enabled,
+        has_quic_peer,
+        kvm_capture_started: AtomicBool::new(false),
+        kvm_capture_stop,
+        kvm_ev_tx,
     });
+
+    #[cfg(target_os = "linux")]
+    if cli.capture_kvm && !state.kvm_capture_started.swap(true, Ordering::SeqCst) {
+        kvm_capture::spawn_evdev_capture_thread(
+            Arc::clone(&state.kvm_capture_cfg),
+            Arc::clone(&state.kvm_capture_enabled),
+            Arc::clone(&state.has_quic_peer),
+            Arc::clone(&state.kvm_capture_stop),
+            state.kvm_ev_tx.clone(),
+        );
+    }
 
     let sock_path = paths.control_socket();
     if sock_path.exists() {
@@ -590,6 +630,77 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Forward captured local evdev KVM events to active QUIC v2 peer.
+    let kvm_state = Arc::clone(&state);
+    let mut kvm_shutdown = shutdown_rx.clone();
+    let kvm_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = kvm_shutdown.changed() => break,
+                maybe_ev = kvm_ev_rx.recv() => {
+                    let Some(ev) = maybe_ev else { break };
+                    let link = {
+                        let links = kvm_state.links.read().await;
+                        links.iter().next().map(|(id, l)| (id.clone(), l.conn.clone(), Arc::clone(&l.control_tx)))
+                    };
+                    match ev {
+                        kvm_capture::KvmForwardedEvent::EnterRemote => {
+                            if let Some((pid, _, _)) = link {
+                                info!(peer = %pid, "KVM entered remote peer");
+                            }
+                        }
+                        kvm_capture::KvmForwardedEvent::ReturnHome => {
+                            info!("KVM returned home (local input ungrabbed)");
+                        }
+                        kvm_capture::KvmForwardedEvent::Move { dx, dy } => {
+                            if let Some((_, conn, _)) = link {
+                                let mn = kvm_state.next_kvm_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                                let _ = send_datagram(&conn, &Datagram::Move {
+                                    route: 1,
+                                    mn,
+                                    es: 0,
+                                    cx: f64::from(dx),
+                                    cy: f64::from(dy),
+                                });
+                            }
+                        }
+                        kvm_capture::KvmForwardedEvent::Button { button, down } => {
+                            if let Some((_, _, ctrl_tx)) = link {
+                                let es = kvm_state.next_kvm_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                                let _ = send_control(
+                                    &mut *ctrl_tx.lock().await,
+                                    &ControlMsg::MouseButton { es, down, button },
+                                ).await;
+                            }
+                        }
+                        kvm_capture::KvmForwardedEvent::Wheel { dx, dy } => {
+                            if let Some((_, _, ctrl_tx)) = link {
+                                let es = kvm_state.next_kvm_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                                let _ = send_control(
+                                    &mut *ctrl_tx.lock().await,
+                                    &ControlMsg::Wheel {
+                                        es,
+                                        dx: dx as f32,
+                                        dy: dy as f32,
+                                    },
+                                ).await;
+                            }
+                        }
+                        kvm_capture::KvmForwardedEvent::Key { code, down } => {
+                            if let Some((_, _, ctrl_tx)) = link {
+                                let es = kvm_state.next_kvm_seq.fetch_add(1, Ordering::Relaxed) as u32;
+                                let _ = send_control(
+                                    &mut *ctrl_tx.lock().await,
+                                    &ControlMsg::KeyEvent { es, down, code: code.into() },
+                                ).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {
             info!("received ctrl-c, shutting down");
@@ -600,8 +711,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    state.kvm_capture_stop.store(true, Ordering::SeqCst);
     state.media.lock().await.stop().await;
     endpoint.close(0u32.into(), b"shutdown");
+    let _ = kvm_task.await;
     let _ = v1_task.await;
     let _ = clip_task.await;
     let _ = disc_task.await;
@@ -651,11 +764,36 @@ fn spawn_peer_loops(
                     }
                     info!(peer = %pid_ctrl, es, down, code = %code, "received KVM key event");
                 }
+                ControlMsg::MouseButton { button, down, .. } => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref uinput) = st_ctrl.uinput
+                        && let Ok(mut guard) = uinput.lock()
+                    {
+                        let _ = guard.inject_button(button, down);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (button, down);
+                }
+                ControlMsg::Wheel { dx, dy, .. } => {
+                    #[cfg(target_os = "linux")]
+                    if let Some(ref uinput) = st_ctrl.uinput
+                        && let Ok(mut guard) = uinput.lock()
+                    {
+                        let _ = guard.inject_wheel(dx, dy);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (dx, dy);
+                }
                 _ => {}
             }
         }
         let _ = conn_ctrl.close_reason();
-        st_ctrl.links.write().await.remove(&pid_ctrl);
+        let remaining = {
+            let mut links = st_ctrl.links.write().await;
+            links.remove(&pid_ctrl);
+            !links.is_empty()
+        };
+        st_ctrl.has_quic_peer.store(remaining, Ordering::Relaxed);
         st_ctrl.peers.write().await.disconnect(&pid_ctrl);
     });
 
@@ -749,6 +887,7 @@ async fn handle_inbound_quic_peer(
             control_tx: Arc::new(Mutex::new(tx)),
         },
     );
+    state.has_quic_peer.store(true, Ordering::Relaxed);
     info!(peer = %device_id, name = %name, "accepted QUIC v2 peer");
     spawn_peer_loops(device_id, conn, rx, state);
     Ok(())
@@ -814,6 +953,7 @@ async fn dial_outbound_peer(
             control_tx: Arc::new(Mutex::new(tx)),
         },
     );
+    state.has_quic_peer.store(true, Ordering::Relaxed);
     spawn_peer_loops(device_id.clone(), conn, rx, Arc::clone(state));
     Ok((device_id, name))
 }
@@ -871,6 +1011,7 @@ async fn handle_ipc_client(
                 discovery_error,
                 mode: pm.mode(),
                 kvm_phase: pm.kvm_phase().clone(),
+                kvm_capture_enabled: state.kvm_capture_enabled.load(Ordering::Relaxed),
                 peer_count: pm.peers().len() + usize::from(phone.as_ref().is_some_and(|p| p.connected)),
                 phone,
                 hub_state_json,
@@ -1104,20 +1245,47 @@ async fn handle_ipc_client(
         }
         IpcRequest::SendFile { peer_id, path } => {
             let conn = state.links.read().await.get(&peer_id).map(|l| l.conn.clone());
-            match conn {
-                Some(c) => {
-                    let tid = state.next_transfer_id.fetch_add(1, Ordering::Relaxed);
-                    let t0 = Instant::now();
-                    match send_file_stream(&c, tid, Path::new(&path)).await {
-                        Ok(rcpt) => IpcResponse::FileSent {
-                            bytes: rcpt.bytes,
-                            sha256_hex: hex_encode(&rcpt.sha256),
-                            elapsed_ms: t0.elapsed().as_millis() as u64,
-                        },
-                        Err(e) => IpcResponse::Error(e.to_string()),
-                    }
+            if let Some(c) = conn {
+                let tid = state.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+                let t0 = Instant::now();
+                match send_file_stream(&c, tid, Path::new(&path)).await {
+                    Ok(rcpt) => IpcResponse::FileSent {
+                        bytes: rcpt.bytes,
+                        sha256_hex: hex_encode(&rcpt.sha256),
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                    },
+                    Err(e) => IpcResponse::Error(e.to_string()),
                 }
-                None => IpcResponse::Error(format!("peer {peer_id} is not connected")),
+            } else {
+                let phone_match = state
+                    .phone
+                    .read()
+                    .await
+                    .as_ref()
+                    .is_some_and(|p| p.connected && (peer_id == "phone" || peer_id == "*" || p.id == peer_id));
+                if phone_match {
+                    let t0 = Instant::now();
+                    let (reply_tx, reply_rx) = oneshot::channel();
+                    let req = v1_server::PhoneFileSendReq {
+                        path: PathBuf::from(&path),
+                        reply: reply_tx,
+                    };
+                    if state.phone_file_tx.send(req).await.is_err() {
+                        IpcResponse::Error("phone file channel closed".into())
+                    } else {
+                        match tokio::time::timeout(Duration::from_secs(30), reply_rx).await {
+                            Ok(Ok(Ok((bytes, sha256_hex)))) => IpcResponse::FileSent {
+                                bytes,
+                                sha256_hex,
+                                elapsed_ms: t0.elapsed().as_millis() as u64,
+                            },
+                            Ok(Ok(Err(e))) => IpcResponse::Error(e),
+                            _ => IpcResponse::Error("phone file transfer timed out".into()),
+                        }
+                    }
+                } else {
+                    IpcResponse::Error(format!("peer {peer_id} is not connected"))
+                }
             }
         }
         IpcRequest::SendClipboard { peer_id, text } => {
@@ -1194,6 +1362,31 @@ async fn handle_ipc_client(
                 }
                 None => IpcResponse::Error(format!("peer {peer_id} is not connected")),
             }
+        }
+        IpcRequest::SetKvmConfig {
+            enabled,
+            edge,
+            resistance_px,
+            cursor_locked,
+        } => {
+            if let Ok(mut cfg) = state.kvm_capture_cfg.lock() {
+                cfg.enabled = enabled;
+                cfg.edge = kvm_capture::parse_edge(&edge);
+                cfg.resistance_px = resistance_px.clamp(0, 400);
+                cfg.cursor_locked = cursor_locked;
+            }
+            state.kvm_capture_enabled.store(enabled, Ordering::SeqCst);
+            #[cfg(target_os = "linux")]
+            if enabled && !state.kvm_capture_started.swap(true, Ordering::SeqCst) {
+                kvm_capture::spawn_evdev_capture_thread(
+                    Arc::clone(&state.kvm_capture_cfg),
+                    Arc::clone(&state.kvm_capture_enabled),
+                    Arc::clone(&state.has_quic_peer),
+                    Arc::clone(&state.kvm_capture_stop),
+                    state.kvm_ev_tx.clone(),
+                );
+            }
+            IpcResponse::Ok
         }
         IpcRequest::ReadClipboard => {
             #[cfg(target_os = "linux")]

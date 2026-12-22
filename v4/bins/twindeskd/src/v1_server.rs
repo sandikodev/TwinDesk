@@ -21,12 +21,31 @@ use tracing::{debug, info, warn};
 use twindesk_core::ipc::{HubEvent, NotifItem, PendingPairInfo, PhoneInfo};
 use twindesk_core::paired::now_unix_ms;
 use twindesk_net::discovery::wire_os_name;
-use twindesk_net::v1_wss::{ServerConfig, TlsStream, WsStream, b64_decode, tls_server_config};
+use twindesk_net::v1_wss::{ServerConfig, TlsStream, WsStream, b64_decode, b64_encode, tls_server_config};
 use twindesk_proto::sas::{commit_of, hex_encode, sas_code};
 
 use crate::DaemonState;
 
 const MAX_RECENT_NOTIFS: usize = 50;
+const MAX_CLIP_IMG_BYTES: usize = 10 * 1024 * 1024;
+const FILE_CHUNK_RAW: usize = 64 * 1024;
+
+pub struct PhoneFileSendReq {
+    pub path: PathBuf,
+    pub reply: oneshot::Sender<Result<(u64, String), String>>,
+}
+
+struct InFlightClipImage {
+    parts_total: usize,
+    parts: Vec<Option<Vec<u8>>>,
+    received: usize,
+    total_bytes: usize,
+}
+
+struct OutgoingPhoneFile {
+    path: PathBuf,
+    reply: Option<oneshot::Sender<Result<(u64, String), String>>>,
+}
 
 fn random_hex(bytes: usize) -> String {
     let rng = SystemRandom::new();
@@ -258,7 +277,7 @@ async fn handle_v1_client(
         }
     }))
     .await?;
-    ws.send_json(&json!({"t": "clip.policy", "accept": true, "images": false, "queue": false}))
+    ws.send_json(&json!({"t": "clip.policy", "accept": true, "images": true, "queue": true}))
         .await?;
     ws.send_json(&json!({"t": "notif.policy", "accept": true, "rich": false}))
         .await?;
@@ -275,12 +294,19 @@ async fn handle_v1_client(
     }
     send_host_dev_state(&mut ws).await?;
 
-    // Phase 3: Cancel-safe active v1 session loop (real `last_rx` watchdog, batch tracking, PhoneHub).
+    // Phase 3: Cancel-safe active v1 session loop (real `last_rx` watchdog, batch tracking, PhoneHub, Host->Phone file send).
     let mut clip_rx = state.clip_broadcast.subscribe();
     let mut phone_tx_rx = state.phone_json_tx.subscribe();
+    let mut file_send_rx = if is_phone {
+        Some(state.phone_file_rx.lock().await)
+    } else {
+        None
+    };
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_rx = Instant::now();
     let mut in_flight: HashMap<String, InFlightFile> = HashMap::new();
+    let mut in_flight_imgs: HashMap<String, InFlightClipImage> = HashMap::new();
+    let mut out_files: HashMap<String, OutgoingPhoneFile> = HashMap::new();
     let mut batches: HashMap<String, BatchTrack> = HashMap::new();
     let recv_dir = state.paths.cache_dir.join("received");
     let _ = fs::create_dir_all(&recv_dir);
@@ -310,6 +336,39 @@ async fn handle_v1_client(
                     && let Err(e) = ws.send_text(&payload).await
                 {
                     break Err(e);
+                }
+            }
+            send_req = async {
+                match file_send_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(req) = send_req {
+                    match fs::metadata(&req.path) {
+                        Ok(meta) => {
+                            let fid = random_hex(8);
+                            let name = req.path.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin").to_string();
+                            let batch = random_hex(8);
+                            let size = meta.len();
+                            out_files.insert(fid.clone(), OutgoingPhoneFile { path: req.path, reply: Some(req.reply) });
+                            let _ = ws.send_json(&json!({
+                                "t": "file.offer",
+                                "id": fid,
+                                "name": name,
+                                "size": size,
+                                "index": 0,
+                                "count": 1,
+                                "drop": "send",
+                                "batch": batch,
+                                "rel": name,
+                                "bytes": size
+                            })).await;
+                        }
+                        Err(e) => {
+                            let _ = req.reply.send(Err(format!("stat file: {e}")));
+                        }
+                    }
                 }
             }
             frame = ws.recv_text() => {
@@ -388,6 +447,133 @@ async fn handle_v1_client(
                     "clip.request" => {
                         if let Some(text) = state.clipboard.read().await.current_text().map(str::to_string) {
                             let _ = ws.send_json(&json!({"t": "clip", "text": text})).await;
+                        }
+                    }
+                    "clip.queue" => {
+                        if let Some(items) = msg["items"].as_array() {
+                            let mut latest = None;
+                            for item in items.iter().take(30) {
+                                if let Some(text) = item["text"].as_str()
+                                    && state.clipboard.write().await.accept_text(text.to_string())
+                                {
+                                    latest = Some(text.to_string());
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
+                            if let Some(txt) = latest {
+                                twindesk_os::linux_wayland::spawn_wayland_clipboard_writer(txt);
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            let _ = latest;
+                        }
+                    }
+                    "clip.image" => {
+                        if let Some(id) = msg["id"].as_str() {
+                            if let Some(inline_png) = msg["png"].as_str()
+                                && let Some(bytes) = b64_decode(inline_png)
+                                && state.clipboard.write().await.accept_png(bytes.clone())
+                            {
+                                info!(peer = %client_id, bytes = bytes.len(), "v1 inline PNG clipboard received");
+                                #[cfg(target_os = "linux")]
+                                twindesk_os::linux_wayland::spawn_wayland_clipboard_png_writer(bytes);
+                            } else {
+                                let parts_total = msg["parts"].as_u64().unwrap_or(0) as usize;
+                                let bytes_hint = msg["bytes"].as_u64().unwrap_or(0) as usize;
+                                if (1..=64).contains(&parts_total) && bytes_hint <= MAX_CLIP_IMG_BYTES {
+                                    in_flight_imgs.insert(
+                                        id.to_string(),
+                                        InFlightClipImage {
+                                            parts_total,
+                                            parts: vec![None; parts_total],
+                                            received: 0,
+                                            total_bytes: 0,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    "clip.image.part" => {
+                        if let (Some(id), Some(idx), Some(b64)) = (
+                            msg["id"].as_str(),
+                            msg["i"].as_u64().map(|v| v as usize),
+                            msg["data"].as_str(),
+                        ) && let Some(decoded) = b64_decode(b64)
+                        {
+                            let finished = if let Some(img) = in_flight_imgs.get_mut(id)
+                                && idx < img.parts_total
+                                && img.parts[idx].is_none()
+                                && img.total_bytes + decoded.len() <= MAX_CLIP_IMG_BYTES
+                            {
+                                img.total_bytes += decoded.len();
+                                img.parts[idx] = Some(decoded);
+                                img.received += 1;
+                                img.received == img.parts_total
+                            } else {
+                                false
+                            };
+                            if finished && let Some(img) = in_flight_imgs.remove(id) {
+                                let mut full = Vec::with_capacity(img.total_bytes);
+                                for part in img.parts.into_iter().flatten() {
+                                    full.extend_from_slice(&part);
+                                }
+                                if state.clipboard.write().await.accept_png(full.clone()) {
+                                    info!(peer = %client_id, bytes = full.len(), "v1 chunked PNG clipboard received");
+                                    #[cfg(target_os = "linux")]
+                                    twindesk_os::linux_wayland::spawn_wayland_clipboard_png_writer(full);
+                                }
+                            }
+                        }
+                    }
+                    "file.accept" => {
+                        if let Some(fid) = msg["id"].as_str()
+                            && let Some(out) = out_files.get_mut(fid)
+                        {
+                            match fs::read(&out.path) {
+                                Ok(bytes) => {
+                                    let mut hasher = Context::new(&SHA256);
+                                    hasher.update(&bytes);
+                                    let sha = hex_encode(hasher.finish().as_ref());
+                                    for (seq, chunk) in bytes.chunks(FILE_CHUNK_RAW).enumerate() {
+                                        let _ = ws
+                                            .send_json(&json!({
+                                                "t": "file.chunk",
+                                                "id": fid,
+                                                "seq": seq,
+                                                "data": b64_encode(chunk)
+                                            }))
+                                            .await;
+                                    }
+                                    let _ = ws
+                                        .send_json(&json!({"t": "file.end", "id": fid, "sha256": sha}))
+                                        .await;
+                                    if let Some(reply) = out.reply.take() {
+                                        let _ = reply.send(Ok((bytes.len() as u64, sha)));
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = ws
+                                        .send_json(&json!({"t": "file.cancel", "id": fid}))
+                                        .await;
+                                    if let Some(reply) = out.reply.take() {
+                                        let _ = reply.send(Err(format!("read file: {e}")));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "file.refuse" => {
+                        if let Some(fid) = msg["id"].as_str()
+                            && let Some(mut out) = out_files.remove(fid)
+                            && let Some(reply) = out.reply.take()
+                        {
+                            let why = msg["why"].as_str().unwrap_or("refused").to_string();
+                            let _ = reply.send(Err(format!("phone refused file: {why}")));
+                        }
+                    }
+                    "file.done" => {
+                        if let Some(fid) = msg["id"].as_str() {
+                            out_files.remove(fid);
                         }
                     }
                     "notif" => {

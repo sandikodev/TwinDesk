@@ -813,16 +813,26 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Ok(IpcResponse::Peers(peers)) = rpc(&st.sock, &IpcRequest::ListPeers).await
+            let target_peer = if let Ok(IpcResponse::Peers(peers)) =
+                rpc(&st.sock, &IpcRequest::ListPeers).await
                 && let Some(p) = peers.first()
             {
+                Some(p.device_id.clone())
+            } else if let Ok(IpcResponse::Status(s)) = rpc(&st.sock, &IpcRequest::GetStatus).await
+                && s.phone.as_ref().is_some_and(|p| p.connected)
+            {
+                Some("phone".into())
+            } else {
+                None
+            };
+            if let Some(peer_id) = target_peer {
                 let mut sent = 0usize;
                 for path in paths {
                     if matches!(
                         rpc(
                             &st.sock,
                             &IpcRequest::SendFile {
-                                peer_id: p.device_id.clone(),
+                                peer_id: peer_id.clone(),
                                 path
                             }
                         )
@@ -870,12 +880,41 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
         }
         "setKvm" => {
             if let Some(obj) = args.first().and_then(Value::as_object) {
-                let mut p = st.prefs.lock().await;
-                if let Some(v) = obj.get("shared").and_then(Value::as_bool) {
-                    p.kvm_shared = v;
-                }
-                if let Some(v) = obj.get("keyboard").and_then(Value::as_bool) {
-                    p.kvm_keyboard = v;
+                let (shared, edge, resistance, locked) = {
+                    let mut p = st.prefs.lock().await;
+                    if let Some(v) = obj.get("shared").and_then(Value::as_bool) {
+                        p.kvm_shared = v;
+                    }
+                    if let Some(v) = obj.get("keyboard").and_then(Value::as_bool) {
+                        p.kvm_keyboard = v;
+                    }
+                    let edge = obj
+                        .get("pcSide")
+                        .and_then(Value::as_str)
+                        .unwrap_or("right")
+                        .to_string();
+                    let resistance = obj
+                        .get("resistance")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(16) as i32;
+                    let locked = obj
+                        .get("cursorLock")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    (p.kvm_shared, edge, resistance, locked)
+                };
+                if obj.contains_key("capture") || obj.contains_key("pcSide") || obj.contains_key("resistance") || obj.contains_key("cursorLock") {
+                    let enabled = obj.get("capture").and_then(Value::as_bool).unwrap_or(shared);
+                    let _ = rpc(
+                        &st.sock,
+                        &IpcRequest::SetKvmConfig {
+                            enabled,
+                            edge,
+                            resistance_px: resistance,
+                            cursor_locked: locked,
+                        },
+                    )
+                    .await;
                 }
                 push_state = true;
             }
@@ -1334,6 +1373,7 @@ mod tests {
             discovery_error: String::new(),
             mode: SessionMode::Exclusive,
             kvm_phase: KvmPhase::Home,
+            kvm_capture_enabled: false,
             peer_count: 0,
             phone: None,
             hub_state_json: None,

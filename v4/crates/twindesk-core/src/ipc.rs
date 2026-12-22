@@ -154,6 +154,12 @@ pub enum IpcRequest {
         code: String,
         down: bool,
     },
+    SetKvmConfig {
+        enabled: bool,
+        edge: String,
+        resistance_px: i32,
+        cursor_locked: bool,
+    },
     ReadClipboard,
     Notify {
         summary: String,
@@ -175,6 +181,7 @@ pub struct DaemonStatus {
     pub discovery_error: String,
     pub mode: SessionMode,
     pub kvm_phase: KvmPhase,
+    pub kvm_capture_enabled: bool,
     pub peer_count: usize,
     pub phone: Option<PhoneInfo>,
     pub hub_state_json: Option<String>,

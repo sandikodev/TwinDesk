@@ -637,6 +637,7 @@ mod tests {
             discovery_error: String::new(),
             mode: SessionMode::Exclusive,
             kvm_phase: KvmPhase::Home,
+            kvm_capture_enabled: false,
             peer_count: 1,
             phone: None,
             hub_state_json: None,
