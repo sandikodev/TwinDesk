@@ -14,19 +14,22 @@ All measurements below were captured sequentially on the **same machine** with z
 
 | Metric | **Column A: v3.3.5 Electron** (`/opt/TwinDesk/twindesk`) | **Column B: v4 Headless + Tray** (`twindeskd` + `twindesk-ui --tray`) | **Column C: v4 Daemon + Native WebKitGTK UI Open** (incl. `WebKitWebProcess`) |
 |---|---:|---:|---:|
-| **Installed Disk Footprint** | `331 MiB` (`/opt/TwinDesk`) | **`10.20 MiB`** (4 stripped LTO binaries) | **`24.98 MiB`** (4 binaries + v3 UI assets; links system WebKitGTK) |
-| **Processes / Threads** | `11` procs / `104` threads | **`2` procs / `9` threads** | `8` procs / `66` threads (drops back to `2` when window closes) |
-| **Total PSS (Full Tree)** | `322.26 MiB` | **`11.99 MiB`** (**26.9× lower**) | `325.11 MiB` upper-bound (`122.9 MiB` `WebKitWebProcess` + `36.9 MiB` `WebKitNetworkProcess` + `7.7 MiB` `twindeskd`) |
-| **Total RSS (Full Tree)** | `865.27 MiB` | **`11.99 MiB`** (**72.2× lower**) | **`428.20 MiB`** (**−50.5% RSS**) |
-| **Private Heap/Stack (`RssAnon`)** | `212.38 MiB` | **`1.00 MiB`** (**212× lower**) | **`130.44 MiB`** (**−38.6% private heap**) |
-| **10s Idle CPU Time** | `160 ms` (`1.60%` of 1 core) | **`0.0 ms` (`0.00%` of 1 core)** | **`600 ms` (`6.00%` of 1 core)** *(down 11.1× from `66.6%` after disabling software blur/spinners!)* |
-| **10s Idle Context Switches** | `691 vol` | **`0 vol + 0 invol`** | `1,832 vol + 222 invol` |
-| **Cold Start (IPC Ready)** | Multi-second Electron boot | **`20 ms`** | `20 ms` daemon + on-demand GTK3 window |
+| **Installed Disk Footprint** | `331 MiB` (`/opt/TwinDesk`) | **`10.24 MiB`** (4 stripped LTO binaries) | **`25.01 MiB`** (4 binaries + v3 UI assets; links system WebKitGTK) |
+| **Processes / Threads** | `11` procs / `104` threads | **`2` procs / `9` threads** | `8` procs / `83` threads (`66` in SHM mode; drops to `2` when closed) |
+| **Total PSS (Full Tree)** | `357.50 MiB` | **`12.11 MiB`** (**29.5× lower**) | `393.75 MiB` GPU DMA-BUF (`325.11 MiB` in SHM mode; `7.8 MiB` `twindeskd`) |
+| **Total RSS (Full Tree)** | `864.38 MiB` | **`12.11 MiB`** (**71.4× lower**) | **`514.70 MiB`** (**−40.5% RSS**; `428.20 MiB` in SHM mode) |
+| **Private Heap/Stack (`RssAnon`)** | `216.00 MiB` | **`1.00 MiB`** (**216× lower**) | **`170.28 MiB`** (**−21.2%**; `130.44 MiB` in SHM mode) |
+| **10s Idle CPU Time** | `2,200 ms` (`22.0%` of 1 core) | **`0.0 ms` (`0.00%` of 1 core)** | `3,370 ms` (`33.7%` GPU warmup; `6.0%` settled SHM mode) |
+| **10s Idle Context Switches** | `3,203 vol + 2,750 invol` | **`0 vol + 0 invol`** | `6,391 vol + 2,332 invol` |
+| **Cold Start (IPC Ready)** | Multi-second Electron boot | **`33 ms`** | `33 ms` daemon + on-demand GTK3 window |
 
 ### Key Takeaways (and Honest Trade-Offs)
-1. **Background / Always-On Mode (95%+ of desktop uptime)**: Separating the zero-GC Rust daemon + D-Bus SNI tray from the UI window cuts background memory from **`322 MiB PSS / 865 MiB RSS`** (Electron) down to **`11.99 MiB` (`1.00 MiB` private heap)** and **`0.00%` idle CPU**.
-2. **While the Settings Window is Open (Hybrid Stage 1)**: Disabling `backdrop-filter` blur & infinite idle CSS spinner animations under `WEBKIT_DISABLE_DMABUF_RENDERER=1` slashed Column C idle CPU **11.1×** (`66.6%` → **`6.0%`**), dropped PSS by **`77.6 MiB`** (`402.7` → **`325.1 MiB`** upper-bound), and cut RSS **in half** vs Electron (`428 MiB` vs `865 MiB`).
-3. **Why Stage 2 (Pure-Rust GPU UI for Hot Views) Still Matters**: Electron still edges out software-composited WebKitGTK slightly on idle CPU when the settings window stays open (`1.6%` vs `6.0%`), showing concretely why incrementally moving high-frequency surfaces (Tray popover, Pairing modal, Live Screen Viewer) to native Rust GPU rendering is the right Stage 2 step.
+1. **Background / Always-On Mode (95%+ of desktop uptime)**: Separating the zero-GC Rust daemon + D-Bus SNI tray from the UI window cuts background memory from **`357.5 MiB PSS / 864.4 MiB RSS`** (Electron) down to **`12.11 MiB` (`1.00 MiB` private heap)** and **`0.00%` idle CPU**.
+2. **Interactivity vs Memory on WebKitGTK 2.54.1 (Measured A/B)**:
+   - Unconditionally forcing `WEBKIT_DISABLE_DMABUF_RENDERER=1` pushed every hover, scroll, and toggle through CPU rasterization (feeling laggy on Celeron N4020).
+   - Defaulting Intel/AMD Mesa to **GPU DMA-BUF** (and falling back to `WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` only on proprietary NVIDIA) + unconditionally stripping `backdrop-filter: blur(24px)`, layout/filter/box-shadow transitions, and infinite idle spinners in `NATIVE_CSS` keeps interactivity crisp while honoring user env overrides (`WEBKIT_DMABUF_RENDERER_FORCE_SHM=1` also cuts 5s warmup ticks nearly in half vs legacy `DISABLE_DMABUF`: `252` vs `484`).
+   - Trade-off while the settings window stays open: GPU DMA-BUF adds ~15 Skia/GL worker threads and ~69 MiB PSS over SHM (`393.8 MiB` vs `325.1 MiB`), still **−40.5% RSS** and **−21.2% private heap** vs Electron — and all 8 WebKit child processes vanish immediately when the window closes.
+3. **Why Stage 2 (Pure-Rust GPU UI for Hot Views) Still Matters**: Electron and WebKitGTK both pay 300–400 MiB PSS while the settings window is open. Incrementally moving high-frequency surfaces (Tray popover, Pairing modal, Live Screen Viewer) to native Rust GPU rendering solves both interactivity and open-window memory together.
 
 ## 2. Protocol AEAD Micro-Benchmark (28-byte `MOVE`, seal + open)
 
@@ -34,9 +37,9 @@ Measured on the same Intel Celeron N4020 (`./dev.sh bench-compare`):
 
 | Implementation | Latency / packet | Throughput | Heap Allocs / pkt |
 |---|---:|---:|---:|
-| **TwinDesk v3** (`shared/inputlane.js`, Node.js) | `150,554.0 ns` (`150.6 µs`) | `6.6k pkt/s` | 4+ V8 allocs + new `Cipheriv` |
-| **TwinDesk v4** (`twindesk-proto`, `ring` in-place) | **`1,050.0 ns` (`1.05 µs`)** | **`952.4k pkt/s`** | **0 heap allocs (zero-GC)** |
-| **Delta** | **143.4× faster** | **144× higher** | **Zero GC pauses** |
+| **TwinDesk v3** (`shared/inputlane.js`, Node.js) | `146,932.2 ns` (`146.9 µs`) | `6.8k pkt/s` | 4+ V8 allocs + new `Cipheriv` |
+| **TwinDesk v4** (`twindesk-proto`, `ring` in-place) | **`665.2 ns` (`0.67 µs`)** | **`1,503.2k pkt/s`** | **0 heap allocs (zero-GC)** |
+| **Delta** | **220.9× faster** | **221× higher** | **Zero GC pauses** |
 
 *(Note: AEAD latency fluctuates between `0.54–1.05 µs` on this throttled 1.1 GHz Celeron N4020 depending on thermal/boost state; v3 Node.js ranges `143–151 µs` on the same run.)*
 

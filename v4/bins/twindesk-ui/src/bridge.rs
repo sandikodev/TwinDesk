@@ -137,9 +137,26 @@ impl ParityTracker {
 
 #[derive(Clone)]
 enum SseEvent {
-    State(String),
+    State { payload: Arc<str>, diff_key: u64 },
     Hub(String),
     Daemon(String),
+}
+
+fn compute_state_diff_key(v: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut cloned = v.clone();
+    if let Some(ui) = cloned.get_mut("ui").and_then(Value::as_object_mut) {
+        ui.remove("tab");
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cloned.to_string().hash(&mut h);
+    h.finish()
+}
+
+fn pack_state_event(v: &Value) -> SseEvent {
+    let payload: Arc<str> = Arc::from(v.to_string());
+    let diff_key = compute_state_diff_key(v);
+    SseEvent::State { payload, diff_key }
 }
 
 struct BridgeState {
@@ -428,7 +445,7 @@ fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
         },
         "addresses": addrs,
         "stream": { "active": false, "watching": false, "remote": null },
-        "wake": { "on": true, "supported": true, "peers": {}, "waking": null },
+        "wake": { "on": true, "supported": true, "checked": true, "peers": {}, "waking": null },
         "macInput": false,
         "input": "home",
         "kvmState": {
@@ -448,6 +465,7 @@ fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
         "monitor": {},
         "clipboard": {
             "on": prefs.clip_on,
+            "enabled": prefs.clip_on,
             "needsWlClipboard": needs_clip_helper,
             "history": clip_hist,
         },
@@ -475,7 +493,25 @@ fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
         "app": { "multi": format!("{:?}", status.mode) == "Mesh" },
         "proximityLockSupported": false,
         "engines": { "input": "twindesk-proto-v4-ring", "transport": "quic-v2+v1-wss" },
-        "updates": null,
+        "updates": {
+            "current": format!("{} (Rust v4)", status.version),
+            "auto": false,
+            "install": false,
+            "checking": false,
+            "latest": Value::Null,
+            "available": false,
+            "error": "",
+            "checkedAt": 0,
+            "noReleases": false,
+            "skipped": false,
+            "promptUpdate": false,
+            "canInstall": false,
+            "stage": "",
+            "progress": 0,
+            "installError": "",
+            "download": Value::Null,
+            "releaseUrl": "https://github.com/InukaAsith/TwinDesk/releases",
+        },
         "localApi": null,
         "firewall": { "ok": true, "checking": false, "tool": "none", "message": "No firewall is on" },
         "session": {
@@ -540,7 +576,7 @@ fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
             },
             "connecting": Value::Null,
             "held": false,
-            "assets": usize::from(ph.wallpaper.is_some()),
+            "assets": usize::from(ph.has_wallpaper),
             "info": {
                 "model": ph.model,
                 "maker": ph.maker,
@@ -690,7 +726,6 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                 .filter(|s| !s.is_empty())
                 .unwrap_or("*")
                 .to_string();
-            push_state = true;
             match rpc(&st.sock, &IpcRequest::DisconnectPeer { id }).await {
                 Ok(IpcResponse::Ok) => json!({ "ok": true }),
                 Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
@@ -698,18 +733,18 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             }
         }
         "phoneAssets" => {
-            let (wall, apps) = match rpc(&st.sock, &IpcRequest::GetStatus).await {
-                Ok(IpcResponse::Status(s)) => {
-                    let w = s.phone.and_then(|p| p.wallpaper).unwrap_or_default();
-                    let a = s
-                        .phone_apps_json
-                        .as_deref()
-                        .and_then(|j| serde_json::from_str::<Value>(j).ok())
-                        .and_then(|v| v.get("apps").cloned())
-                        .unwrap_or_else(|| json!([]));
-                    (w, a)
-                }
-                _ => (String::new(), json!([])),
+            let wall = match rpc(&st.sock, &IpcRequest::GetPhoneWallpaper).await {
+                Ok(IpcResponse::PhoneWallpaper(w)) => w.unwrap_or_default(),
+                _ => String::new(),
+            };
+            let apps = match rpc(&st.sock, &IpcRequest::GetStatus).await {
+                Ok(IpcResponse::Status(s)) => s
+                    .phone_apps_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<Value>(j).ok())
+                    .and_then(|v| v.get("apps").cloned())
+                    .unwrap_or_else(|| json!([])),
+                _ => json!([]),
             };
             json!({ "apk": false, "adb": false, "wallpaper": wall, "apps": apps })
         }
@@ -1030,7 +1065,23 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                 "site" => "https://twindesk.app",
                 "siteAndroid" => "https://twindesk.app/android",
                 "siteIos" => "https://twindesk.app/ios",
+                "portfolio" => "https://inukaasith.vercel.app",
                 "github" => "https://github.com/InukaAsith/TwinDesk",
+                "releases" => "https://github.com/InukaAsith/TwinDesk/releases",
+                "licence" => "https://github.com/InukaAsith/TwinDesk/blob/main/LICENSE",
+                "logs" => {
+                    let log_dir = st
+                        .sock
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .map(|r| r.join("state"))
+                        .unwrap_or_else(|| AppPaths::resolve().state_dir);
+                    let _ = fs::create_dir_all(&log_dir);
+                    return match twindesk_os::open_target(&log_dir.display().to_string()) {
+                        Ok(()) => json!({ "ok": true }),
+                        Err(e) => json!({ "ok": false, "error": e }),
+                    };
+                }
                 s if s.starts_with("https://") || s.starts_with("http://") => s,
                 _ => "",
             };
@@ -1189,19 +1240,17 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                     )
                     .await;
                 }
-                push_state = true;
             }
             json!({ "ok": true })
         }
         "setClipboard" => {
             if let Some(v) = args
                 .first()
-                .and_then(|o| o.get("on"))
+                .and_then(|o| o.get("on").or_else(|| o.get("enabled")))
                 .and_then(Value::as_bool)
             {
                 st.prefs.lock().await.clip_on = v;
                 persist_prefs(st).await;
-                push_state = true;
             }
             json!({ "ok": true })
         }
@@ -1213,7 +1262,6 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             {
                 st.prefs.lock().await.files_on = v;
                 persist_prefs(st).await;
-                push_state = true;
             }
             json!({ "ok": true })
         }
@@ -1225,7 +1273,6 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             {
                 st.prefs.lock().await.notifs_on = v;
                 persist_prefs(st).await;
-                push_state = true;
             }
             json!({ "ok": true })
         }
@@ -1250,7 +1297,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
     };
 
     if push_state && let Ok(v) = query_v3_state(st).await {
-        let _ = st.events_tx.send(SseEvent::State(v.to_string()));
+        let _ = st.events_tx.send(pack_state_event(&v));
     }
     reply
 }
@@ -1408,28 +1455,27 @@ fn render_shim_js(token: &str) -> String {
     )
 }
 
-const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK Wayland smoothness (served from same origin for style-src 'self') */
+const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (unconditional — independent of DMA-BUF fallback).
+ * Cuts scroll/hover/toggle CPU on both software and low-power iGPU rendering while preserving
+ * the exact dark glass palette and layout without modifying upstream v3 stylesheets. */
 #content {
   scrollbar-gutter: stable;
-}
-.glass body::before,
-#sidebar {
-  transform: translateZ(0);
-  backface-visibility: hidden;
 }
 /* Eliminate opacity:0 + translateY staggered re-render flash on tab switches */
 .page:not([hidden]) .page-head,
 .page:not([hidden]) .page-body > * {
   animation: none !important;
 }
-"#;
-
-const NATIVE_SW_CSS: &str = r#"/* Software-composited low-CPU override (active when WEBKIT_DISABLE_DMABUF_RENDERER=1)
- * Preserves the exact dark glass colors & layout while cutting idle CPU from ~66% -> low single digits. */
+/* Kill expensive sticky backdrop-filter readbacks & full-overlay blurs */
 *, *::before, *::after {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+.glass .page:has(.sections) .page-head,
+.glass .updater-banner {
+  background: rgba(24, 24, 28, 0.94) !important;
+}
+/* Pause decorative & infinite idle animations */
 .spin,
 .ios-spin,
 .dot.good,
@@ -1440,9 +1486,23 @@ const NATIVE_SW_CSS: &str = r#"/* Software-composited low-CPU override (active w
 .dv-tiles.editing .dv-tile {
   animation: none !important;
 }
-.glass .page:has(.sections) .page-head,
-.glass .updater-banner {
-  background: rgba(18, 20, 28, 0.92) !important;
+/* Eliminate layout/filter/box-shadow hover & press transitions; keep crisp transform-only switch slide */
+.nav-item,
+.nav-item .tile,
+.btn,
+.seg button,
+.row.clickable,
+.chev,
+.card,
+.hg-card {
+  transition: none !important;
+}
+.switch {
+  transition: background-color 0.14s linear !important;
+}
+.switch::after {
+  width: 18px !important;
+  transition: transform 0.14s ease-out !important;
 }
 "#;
 
@@ -1483,7 +1543,7 @@ async fn write_forbidden(stream: &mut TcpStream, reason: &str) {
 }
 
 async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = [0u8; 8 * 1024];
     let Ok(n) = stream.read(&mut buf).await else {
         return;
     };
@@ -1589,21 +1649,12 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     }
 
     if method == "GET" && clean_path == "/__td4__/native.css" {
-        let sw_render = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER")
-            .ok()
-            .as_deref()
-            == Some("1");
-        let css = if sw_render {
-            format!("{NATIVE_CSS}{NATIVE_SW_CSS}")
-        } else {
-            NATIVE_CSS.to_string()
-        };
         let _ = write_http_with_cache(
             &mut stream,
             "200 OK",
             "text/css; charset=utf-8",
             "public, max-age=3600",
-            css.as_bytes(),
+            NATIVE_CSS.as_bytes(),
         )
         .await;
         return;
@@ -1634,21 +1685,15 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         if stream.write_all(sse_hdr.as_bytes()).await.is_err() {
             return;
         }
-        let state_diff_key = |v: &Value| -> String {
-            let mut cloned = v.clone();
-            if let Some(ui) = cloned.get_mut("ui").and_then(Value::as_object_mut) {
-                ui.remove("tab");
-            }
-            cloned.to_string()
-        };
-        let mut last_sent = String::new();
-        if let Ok(initial) = query_v3_state(&st).await {
-            let s = initial.to_string();
-            let msg = format!("data: {s}\n\n");
+        let mut last_key: Option<u64> = None;
+        if let Ok(initial) = query_v3_state(&st).await
+            && let SseEvent::State { payload, diff_key } = pack_state_event(&initial)
+        {
+            let msg = format!("data: {payload}\n\n");
             if stream.write_all(msg.as_bytes()).await.is_err() {
                 return;
             }
-            last_sent = state_diff_key(&initial);
+            last_key = Some(diff_key);
         }
         let mut rx = st.events_tx.subscribe();
         let mut keepalive = tokio::time::interval(Duration::from_secs(20));
@@ -1656,14 +1701,11 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             tokio::select! {
                 ev = rx.recv() => {
                     match ev {
-                        Ok(SseEvent::State(payload)) => {
-                            let key = serde_json::from_str::<Value>(&payload)
-                                .map(|v| state_diff_key(&v))
-                                .unwrap_or_else(|_| payload.clone());
-                            if key != last_sent {
+                        Ok(SseEvent::State { payload, diff_key }) => {
+                            if last_key != Some(diff_key) {
                                 let msg = format!("data: {payload}\n\n");
                                 if stream.write_all(msg.as_bytes()).await.is_err() { break; }
-                                last_sent = key;
+                                last_key = Some(diff_key);
                             }
                         }
                         Ok(SseEvent::Hub(json_str)) => {
@@ -1675,13 +1717,12 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
                             if stream.write_all(msg.as_bytes()).await.is_err() { break; }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
-                            if let Ok(v) = query_v3_state(&st).await {
-                                let key = state_diff_key(&v);
-                                if key != last_sent {
-                                    let s = v.to_string();
-                                    if stream.write_all(format!("data: {s}\n\n").as_bytes()).await.is_err() { break; }
-                                    last_sent = key;
-                                }
+                            if let Ok(v) = query_v3_state(&st).await
+                                && let SseEvent::State { payload, diff_key } = pack_state_event(&v)
+                                && last_key != Some(diff_key)
+                            {
+                                if stream.write_all(format!("data: {payload}\n\n").as_bytes()).await.is_err() { break; }
+                                last_key = Some(diff_key);
                             }
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
@@ -1759,9 +1800,14 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     let _ = write_http(&mut stream, "404 Not Found", "text/plain", b"not found").await;
 }
 
-/// Persistent real-time `IpcRequest::Subscribe` push listener with automatic reconnect.
+/// Persistent real-time `IpcRequest::Subscribe` push listener with backoff & burst coalescing.
 async fn run_daemon_subscriber(st: Arc<BridgeState>, mut shutdown: watch::Receiver<bool>) {
     let mut was_offline = false;
+    let mut logged_err = false;
+    let mut state_dirty = false;
+    let mut coalesce_tick = tokio::time::interval(Duration::from_millis(25));
+    coalesce_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     loop {
         if *shutdown.borrow() {
             break;
@@ -1778,37 +1824,55 @@ async fn run_daemon_subscriber(st: Arc<BridgeState>, mut shutdown: watch::Receiv
                 _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
             }
         };
-        if write_framed(&mut stream, &IpcRequest::Subscribe).await.is_err() {
-            continue;
+        if let Err(e) = write_framed(&mut stream, &IpcRequest::Subscribe).await {
+            if !logged_err {
+                eprintln!("[twindesk-ui] IPC Subscribe send failed: {e}");
+                logged_err = true;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+            }
         }
-        let Ok(_ack) = read_framed::<_, IpcResponse>(&mut stream).await else {
-            continue;
-        };
+        if let Err(e) = read_framed::<_, IpcResponse>(&mut stream).await {
+            if !logged_err {
+                eprintln!("[twindesk-ui] IPC Subscribe ack failed: {e}");
+                logged_err = true;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+            }
+        }
+        logged_err = false;
         if was_offline {
             was_offline = false;
             let _ = st
                 .events_tx
                 .send(SseEvent::Daemon(r#"{"online":true}"#.into()));
-            if let Ok(v) = query_v3_state(&st).await {
-                let _ = st.events_tx.send(SseEvent::State(v.to_string()));
-            }
+            state_dirty = true;
         }
 
         loop {
-            let ev_res = tokio::select! {
+            tokio::select! {
                 _ = shutdown.changed() => return,
-                res = read_framed::<_, DaemonPushEvent>(&mut stream) => res,
-            };
-            match ev_res {
-                Ok(DaemonPushEvent::HubEvent(ev)) => {
-                    let _ = st.events_tx.send(SseEvent::Hub(ev.json));
-                }
-                Ok(DaemonPushEvent::StateChanged) => {
+                _ = coalesce_tick.tick(), if state_dirty => {
+                    state_dirty = false;
                     if let Ok(v) = query_v3_state(&st).await {
-                        let _ = st.events_tx.send(SseEvent::State(v.to_string()));
+                        let _ = st.events_tx.send(pack_state_event(&v));
                     }
                 }
-                Err(_) => break,
+                res = read_framed::<_, DaemonPushEvent>(&mut stream) => {
+                    match res {
+                        Ok(DaemonPushEvent::HubEvent(ev)) => {
+                            let _ = st.events_tx.send(SseEvent::Hub(ev.json));
+                        }
+                        Ok(DaemonPushEvent::StateChanged) => {
+                            state_dirty = true;
+                        }
+                        Err(_) => break,
+                    }
+                }
             }
         }
     }

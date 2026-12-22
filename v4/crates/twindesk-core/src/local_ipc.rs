@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::ipc::{MAX_IPC_FRAME, decode_frame, encode_frame};
+use crate::ipc::{decode_frame, encode_frame, parse_frame_header};
 use crate::xdg::AppPaths;
 
 #[cfg(unix)]
@@ -125,14 +125,15 @@ where
         let frame = encode_frame(req).map_err(|e| e.to_string())?;
         stream.write_all(&frame).map_err(|e| e.to_string())?;
         stream.flush().map_err(|e| e.to_string())?;
-        let mut len_buf = [0u8; 4];
-        stream
-            .read_exact(&mut len_buf)
-            .map_err(|e| e.to_string())?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len > MAX_IPC_FRAME {
-            return Err("IPC response too large".into());
-        }
+        let mut hdr = [0u8; 8];
+        stream.read_exact(&mut hdr).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                "IPC connection closed (daemon may be an older build; restart twindeskd)".into()
+            } else {
+                e.to_string()
+            }
+        })?;
+        let len = parse_frame_header(hdr).map_err(|e| e.to_string())?;
         let mut body = vec![0u8; len];
         stream.read_exact(&mut body).map_err(|e| e.to_string())?;
         decode_frame(&body).map_err(|e| e.to_string())
@@ -173,15 +174,15 @@ pub async fn write_framed<S: AsyncWrite + Unpin, T: serde::Serialize>(
 pub async fn read_framed<S: AsyncRead + Unpin, T: for<'de> serde::Deserialize<'de>>(
     stream: &mut S,
 ) -> Result<T, String> {
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| e.to_string())?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_IPC_FRAME {
-        return Err(format!("IPC frame exceeds limit ({len} bytes)"));
-    }
+    let mut hdr = [0u8; 8];
+    stream.read_exact(&mut hdr).await.map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            "IPC connection closed (daemon may be an older build; restart twindeskd)".into()
+        } else {
+            e.to_string()
+        }
+    })?;
+    let len = parse_frame_header(hdr).map_err(|e| e.to_string())?;
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body).await.map_err(|e| e.to_string())?;
     decode_frame(&body).map_err(|e| e.to_string())

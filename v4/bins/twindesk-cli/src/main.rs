@@ -225,6 +225,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
             None => println!("No pending pairing requests."),
         },
+        IpcResponse::PhoneWallpaper(w) => {
+            println!("wallpaper: {}", if w.is_some() { "present" } else { "none" });
+        }
         IpcResponse::PairedList(list) => {
             if list.is_empty() {
                 println!("No paired devices saved.");

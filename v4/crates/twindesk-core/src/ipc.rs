@@ -11,11 +11,18 @@ use crate::peer_manager::ConnectedPeer;
 
 /// Matches `MAX_WS_PAYLOAD` (16 MiB) so large `media.view` / `phone.apps` PhoneHub payloads never fail IPC.
 pub const MAX_IPC_FRAME: usize = 16 * 1024 * 1024;
+/// 4-byte wire magic + schema version so stale running daemons fail loudly instead of cryptic EOF errors.
+pub const IPC_MAGIC: [u8; 3] = *b"TD4";
+pub const IPC_VERSION: u8 = 2;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
     #[error("IPC frame exceeds limit ({0} bytes)")]
     FrameTooLarge(usize),
+    #[error("IPC protocol mismatch (restart twindeskd to match this build)")]
+    ProtocolMismatch,
+    #[error("IPC version mismatch (client v{expected} != peer v{got}; restart twindeskd)")]
+    VersionMismatch { expected: u8, got: u8 },
     #[error("postcard codec error: {0}")]
     Codec(#[from] postcard::Error),
 }
@@ -80,6 +87,7 @@ pub struct PhoneInfo {
     pub charging: bool,
     pub connected: bool,
     pub colors: Vec<String>,
+    pub has_wallpaper: bool,
     pub wallpaper: Option<String>,
 }
 
@@ -138,6 +146,7 @@ pub enum IpcRequest {
     ListDisplays,
     ListEvdev,
     GetQrPair,
+    GetPhoneWallpaper,
     GetPendingPair,
     RespondPair {
         allow: bool,
@@ -269,6 +278,7 @@ pub enum IpcResponse {
         port: u16,
     },
     PendingPair(Option<PendingPairInfo>),
+    PhoneWallpaper(Option<String>),
     PairedList(Vec<PairedPeerInfo>),
     Notifs(Vec<NotifItem>),
     HubEvents(Vec<HubEvent>),
@@ -297,10 +307,29 @@ pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, IpcError> {
     if body.len() > MAX_IPC_FRAME {
         return Err(IpcError::FrameTooLarge(body.len()));
     }
-    let mut out = Vec::with_capacity(4 + body.len());
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&IPC_MAGIC);
+    out.push(IPC_VERSION);
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
     out.extend_from_slice(&body);
     Ok(out)
+}
+
+pub fn parse_frame_header(header: [u8; 8]) -> Result<usize, IpcError> {
+    if header[0..3] != IPC_MAGIC {
+        return Err(IpcError::ProtocolMismatch);
+    }
+    if header[3] != IPC_VERSION {
+        return Err(IpcError::VersionMismatch {
+            expected: IPC_VERSION,
+            got: header[3],
+        });
+    }
+    let len = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if len > MAX_IPC_FRAME {
+        return Err(IpcError::FrameTooLarge(len));
+    }
+    Ok(len)
 }
 
 pub fn decode_frame<T: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<T, IpcError> {
@@ -308,4 +337,30 @@ pub fn decode_frame<T: for<'de> Deserialize<'de>>(payload: &[u8]) -> Result<T, I
         return Err(IpcError::FrameTooLarge(payload.len()));
     }
     Ok(postcard::from_bytes(payload)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_header_detects_magic_and_version_mismatch() {
+        let enc = encode_frame(&IpcRequest::Ping).unwrap();
+        let hdr: [u8; 8] = enc[..8].try_into().unwrap();
+        assert_eq!(parse_frame_header(hdr).unwrap(), enc.len() - 8);
+
+        let mut bad_magic = hdr;
+        bad_magic[0] = b'X';
+        assert!(matches!(
+            parse_frame_header(bad_magic),
+            Err(IpcError::ProtocolMismatch)
+        ));
+
+        let mut bad_ver = hdr;
+        bad_ver[3] = IPC_VERSION + 1;
+        assert!(matches!(
+            parse_frame_header(bad_ver),
+            Err(IpcError::VersionMismatch { .. })
+        ));
+    }
 }

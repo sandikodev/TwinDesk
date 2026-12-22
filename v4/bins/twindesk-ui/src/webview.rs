@@ -233,13 +233,15 @@ pub fn open_native_webview(
         let settings = (api.webkit_web_view_get_settings)(webview);
         if !settings.is_null() {
             (api.webkit_settings_set_enable_developer_extras)(settings, 1);
-            (api.webkit_settings_set_enable_smooth_scrolling)(settings, 1);
+            // Crisp instant wheel scrolling avoids compounding frame latency on low-power GPUs.
+            (api.webkit_settings_set_enable_smooth_scrolling)(settings, 0);
         }
 
+        // Match --base (#18181c) to avoid startup color flash before CSS paints.
         let bg = GdkRgba {
-            red: 12.0 / 255.0,
-            green: 14.0 / 255.0,
-            blue: 20.0 / 255.0,
+            red: 24.0 / 255.0,
+            green: 24.0 / 255.0,
+            blue: 28.0 / 255.0,
             alpha: 1.0,
         };
         (api.webkit_web_view_set_background_color)(webview, &bg);

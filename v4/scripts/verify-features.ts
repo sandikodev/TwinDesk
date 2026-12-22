@@ -462,6 +462,12 @@ try {
   if (!caps || caps.os !== 'linux' || !caps.clipboard_mode) {
     throw new Error(`Expected honest _v4.capabilities object, got ${JSON.stringify(caps)}`);
   }
+  if (!finalState?.updates || finalState.updates.available !== false || finalState.updates.checkedAt !== 0) {
+    throw new Error(`Expected honest updates object preventing cluttered About buttons, got ${JSON.stringify(finalState?.updates)}`);
+  }
+  if (finalState?.wake?.checked !== true || finalState?.clipboard?.enabled !== true) {
+    throw new Error(`Expected wake.checked=true & clipboard.enabled=true, got wake=${JSON.stringify(finalState?.wake)} clip=${JSON.stringify(finalState?.clipboard)}`);
+  }
 
   // 10. Real `disconnect()` RPC actually closes the phone WSS session & clears connected state!
   const byeP = nextPhoneMsg((m) => m.t === 'bye');

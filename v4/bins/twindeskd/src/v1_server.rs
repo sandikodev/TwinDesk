@@ -349,6 +349,7 @@ async fn handle_v1_client(
             charging: false,
             connected: true,
             colors: Vec::new(),
+            has_wallpaper: false,
             wallpaper: None,
         });
         state.notify_state_changed();
@@ -458,6 +459,7 @@ async fn handle_v1_client(
                                 && w.starts_with("data:image/")
                                 && w.len() <= 2 * 1024 * 1024
                             {
+                                p.has_wallpaper = true;
                                 p.wallpaper = Some(w.to_string());
                             }
                         }

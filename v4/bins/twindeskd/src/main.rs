@@ -63,6 +63,7 @@ pub(crate) struct DaemonState {
     pub peers: RwLock<PeerManager>,
     links: RwLock<HashMap<String, ActivePeerLink>>,
     pub discovered: RwLock<HashMap<String, (Beacon, IpAddr, Instant)>>,
+    pub displays_cache: Mutex<Option<(Instant, Vec<DisplayRect>)>>,
     pub paired: RwLock<PairedStore>,
     pub qr_ticket: Mutex<Option<QrTicket>>,
     pub pending_pair: RwLock<Option<PendingPairInfo>>,
@@ -137,7 +138,12 @@ impl DaemonState {
                 c.history().to_vec(),
             )
         };
-        let phone = self.phone.read().await.clone();
+        let mut phone = self.phone.read().await.clone();
+        // Keep the up-to-2 MiB wallpaper data URI out of every periodic/event snapshot;
+        // UI fetches it lazily via `IpcRequest::GetPhoneWallpaper` inside `phoneAssets()`.
+        if let Some(ref mut p) = phone {
+            p.wallpaper = None;
+        }
         let hub_state_json = self.hub_state_json.read().await.clone();
         let call_state_json = self.call_state_json.read().await.clone();
         let phone_apps_json = self.phone_apps_json.read().await.clone();
@@ -222,11 +228,23 @@ impl DaemonState {
         }
     }
 
+    async fn list_displays_cached(&self) -> Vec<DisplayRect> {
+        const TTL: Duration = Duration::from_secs(5);
+        if let Some((at, ref list)) = *self.displays_cache.lock().await
+            && at.elapsed() < TTL
+        {
+            return list.clone();
+        }
+        let fresh = Self::list_displays_now().await;
+        *self.displays_cache.lock().await = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+
     async fn build_snapshot(&self) -> DaemonSnapshot {
         let status = self.build_status().await;
         let peers = self.peers.read().await.peers();
         let discovered = self.list_discovered_now().await;
-        let displays = Self::list_displays_now().await;
+        let displays = self.list_displays_cached().await;
         let paired = self
             .paired
             .read()
@@ -464,6 +482,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         peers: RwLock::new(peers),
         links: RwLock::new(HashMap::new()),
         discovered: RwLock::new(HashMap::new()),
+        displays_cache: Mutex::new(None),
         paired: RwLock::new(paired),
         qr_ticket: Mutex::new(None),
         pending_pair: RwLock::new(None),
@@ -1139,6 +1158,10 @@ async fn handle_ipc_client(
         IpcRequest::GetPendingPair => {
             IpcResponse::PendingPair(state.pending_pair.read().await.clone())
         }
+        IpcRequest::GetPhoneWallpaper => {
+            let wall = state.phone.read().await.as_ref().and_then(|p| p.wallpaper.clone());
+            IpcResponse::PhoneWallpaper(wall)
+        }
         IpcRequest::RespondPair { allow } => {
             if let Some(tx) = state.pair_decision_tx.lock().await.take() {
                 let _ = tx.send(allow);
@@ -1308,7 +1331,9 @@ async fn handle_ipc_client(
             } else {
                 *state.ui_prefs_json.write().await = json.clone();
                 let path = state.paths.ui_prefs_file();
-                let res = save_ui_prefs_atomic(&path, &json);
+                let res = tokio::task::spawn_blocking(move || save_ui_prefs_atomic(&path, &json))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("ui prefs task join: {e}")));
                 state.notify_state_changed();
                 match res {
                     Ok(()) => IpcResponse::Ok,

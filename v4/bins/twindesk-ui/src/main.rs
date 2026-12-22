@@ -76,14 +76,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             env::set_var("GTK_THEME", "Adwaita:dark");
         }
     }
-    // WebKitGTK 2.42+ DMA-BUF Wayland swap frequently flashes/tears on wlroots (Sway/SwayFX/Hyprland)
-    // + Mesa when toggling composited DOM pages. Default to clean synchronous presentation unless overridden.
+    // Targeted Wayland fallback: use DMA-BUF/Skia GPU acceleration on Intel/AMD Mesa by default,
+    // and fall back to SHM only on proprietary NVIDIA drivers where explicit-sync/wlroots bugs occur.
+    // Explicit user WEBKIT_DISABLE_DMABUF_RENDERER / WEBKIT_DMABUF_RENDERER_FORCE_SHM env vars always win.
     if env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        && env::var_os("WEBKIT_DMABUF_RENDERER_FORCE_SHM").is_none()
         && env::var_os("WAYLAND_DISPLAY").is_some()
+        && Path::new("/sys/module/nvidia").exists()
     {
         // SAFETY: Called on main thread before any GTK/WebKit threads exist.
         unsafe {
-            env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+            env::set_var("WEBKIT_DMABUF_RENDERER_FORCE_SHM", "1");
         }
     }
 
