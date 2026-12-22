@@ -38,9 +38,7 @@ package() {
   install -Dm755 target/release/twindeskd "$pkgdir/usr/bin/twindeskd"
   install -Dm755 target/release/twindesk "$pkgdir/usr/bin/twindesk"
   install -Dm755 target/release/twindesk-ui "$pkgdir/usr/bin/twindesk-ui"
-  install -Dm755 target/release/twindesk-bridge "$pkgdir/usr/libexec/twindesk/twindesk-bridge"
   install -Dm755 target/release/twindesk-sysd "$pkgdir/usr/libexec/twindesk/twindesk-sysd"
-  install -Dm755 target/release/twindesk-media "$pkgdir/usr/libexec/twindesk/twindesk-media"
 
   # Read-only TwinDesk UI assets hosted by native WebKitGTK twindesk-ui
   install -dm755 "$pkgdir/usr/share/twindesk/ui"

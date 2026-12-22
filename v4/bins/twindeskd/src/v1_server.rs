@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
-use twindesk_core::ipc::{HubEvent, NotifItem, PendingPairInfo, PhoneInfo};
+use twindesk_core::ipc::{NotifItem, PendingPairInfo, PhoneInfo};
 use twindesk_core::paired::now_unix_ms;
 use twindesk_net::discovery::wire_os_name;
 use twindesk_net::v1_wss::{ServerConfig, TlsStream, WsStream, b64_decode, b64_encode, tls_server_config};
@@ -251,8 +251,14 @@ async fn handle_v1_client(
     );
 
     let session_gen = state.phone_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     if is_phone {
+        if let Some(old) = state.phone_cancel.lock().await.replace(cancel_tx) {
+            let _ = old.send(());
+        }
         *state.hub_state_json.write().await = None;
+        *state.call_state_json.write().await = None;
+        *state.phone_apps_json.write().await = None;
         *state.phone.write().await = Some(PhoneInfo {
             id: client_id.clone(),
             name: client_name.clone(),
@@ -265,6 +271,9 @@ async fn handle_v1_client(
             colors: Vec::new(),
             wallpaper: None,
         });
+        state.notify_state_changed();
+    } else {
+        drop(cancel_tx);
     }
 
     // Enable 2-way clipboard, notifications, file sync, and PhoneHub immediately.
@@ -291,11 +300,14 @@ async fn handle_v1_client(
             "bt": false
         }))
         .await?;
+        ws.send_json(&json!({"t": "phone.apps.list"})).await?;
     }
     send_host_dev_state(&mut ws).await?;
 
-    // Phase 3: Cancel-safe active v1 session loop (real `last_rx` watchdog, batch tracking, PhoneHub, Host->Phone file send).
+    // Phase 3: Biased cancel-safe v1 session loop (Quiet Links, live last_rx, non-blocking I/O,
+    // 2-way PNG clipboard, Host->Phone file send, full PhoneHub).
     let mut clip_rx = state.clip_broadcast.subscribe();
+    let mut clip_png_rx = state.clip_png_broadcast.subscribe();
     let mut phone_tx_rx = state.phone_json_tx.subscribe();
     let mut file_send_rx = if is_phone {
         Some(state.phone_file_rx.lock().await)
@@ -303,7 +315,10 @@ async fn handle_v1_client(
         None
     };
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_rx = Instant::now();
+    let mut last_ping_sent = Instant::now();
+    let mut peer_idle = false;
     let mut in_flight: HashMap<String, InFlightFile> = HashMap::new();
     let mut in_flight_imgs: HashMap<String, InFlightClipImage> = HashMap::new();
     let mut out_files: HashMap<String, OutgoingPhoneFile> = HashMap::new();
@@ -313,63 +328,10 @@ async fn handle_v1_client(
 
     let result = loop {
         tokio::select! {
-            _ = ping_tick.tick() => {
-                if last_rx.elapsed() > Duration::from_secs(12) {
-                    break Err("v1 peer ping timeout".into());
-                }
-                if let Err(e) = ws.flush_pending().await {
-                    break Err(e);
-                }
-                if let Err(e) = ws.send_json(&json!({"t": "ping", "ts": now_unix_ms()})).await {
-                    break Err(e);
-                }
-            }
-            clip = clip_rx.recv() => {
-                if let Ok(text) = clip
-                    && let Err(e) = ws.send_json(&json!({"t": "clip", "text": text})).await
-                {
-                    break Err(e);
-                }
-            }
-            raw_out = phone_tx_rx.recv(), if is_phone => {
-                if let Ok(payload) = raw_out
-                    && let Err(e) = ws.send_text(&payload).await
-                {
-                    break Err(e);
-                }
-            }
-            send_req = async {
-                match file_send_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if let Some(req) = send_req {
-                    match fs::metadata(&req.path) {
-                        Ok(meta) => {
-                            let fid = random_hex(8);
-                            let name = req.path.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin").to_string();
-                            let batch = random_hex(8);
-                            let size = meta.len();
-                            out_files.insert(fid.clone(), OutgoingPhoneFile { path: req.path, reply: Some(req.reply) });
-                            let _ = ws.send_json(&json!({
-                                "t": "file.offer",
-                                "id": fid,
-                                "name": name,
-                                "size": size,
-                                "index": 0,
-                                "count": 1,
-                                "drop": "send",
-                                "batch": batch,
-                                "rel": name,
-                                "bytes": size
-                            })).await;
-                        }
-                        Err(e) => {
-                            let _ = req.reply.send(Err(format!("stat file: {e}")));
-                        }
-                    }
-                }
+            biased;
+            _ = &mut cancel_rx, if is_phone => {
+                let _ = ws.send_json(&json!({"t": "bye"})).await;
+                break Ok(());
             }
             frame = ws.recv_text() => {
                 let raw = match frame {
@@ -384,7 +346,11 @@ async fn handle_v1_client(
                     "ping" => {
                         let _ = ws.send_json(&json!({"t": "pong", "ts": msg["ts"]})).await;
                     }
-                    "pong" | "idle" | "clip.policy" | "notif.policy" | "pair.sync" => {}
+                    "idle" => {
+                        peer_idle = msg["on"].as_bool().unwrap_or(false);
+                        debug!(peer = %client_id, idle = peer_idle, "v1 peer quiet-link mode changed");
+                    }
+                    "pong" | "clip.policy" | "notif.policy" | "pair.sync" => {}
                     "bye" => break Ok(()),
                     "phone.info" => {
                         if let Some(ref mut p) = *state.phone.write().await {
@@ -415,20 +381,34 @@ async fn handle_v1_client(
                                 p.wallpaper = Some(w.to_string());
                             }
                         }
+                        state.notify_state_changed();
                     }
                     "hub.state" => {
                         *state.hub_state_json.write().await = Some(raw);
+                        state.notify_state_changed();
+                    }
+                    "call.state" => {
+                        *state.call_state_json.write().await = Some(raw.clone());
+                        state.push_hub_event(raw).await;
+                        state.notify_state_changed();
+                    }
+                    "phone.apps" => {
+                        *state.phone_apps_json.write().await = Some(raw.clone());
+                        state.push_hub_event(raw).await;
+                        state.notify_state_changed();
+                    }
+                    "notif.gone" => {
+                        if let Some(nid) = msg["id"].as_str() {
+                            state.notifs.write().await.retain(|n| n.id != nid);
+                            state.notify_state_changed();
+                        }
                     }
                     "call.done" | "call.log" | "contacts" | "sms.threads" | "sms.thread"
                     | "sms.part" | "sms.sent" | "sms.new" | "media.list" | "media.thumb"
-                    | "media.view" | "media.delete" | "media.albums" | "fs.list" | "fs.done" => {
-                        let seq = state.hub_event_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                        let mut ring = state.hub_events.write().await;
-                        ring.push(HubEvent { seq, json: raw });
-                        if ring.len() > 64 {
-                            let excess = ring.len() - 64;
-                            ring.drain(..excess);
-                        }
+                    | "media.view" | "media.delete" | "media.albums" | "media.index"
+                    | "media.has" | "media.backup" | "media.changed" | "fs.list" | "fs.done"
+                    | "hub.set" | "hub.bt" | "adb.state" | "phone.media" => {
+                        state.push_hub_event(raw).await;
                     }
                     "dev.state" => {
                         if msg["ask"].as_bool() == Some(true) {
@@ -440,6 +420,7 @@ async fn handle_v1_client(
                             && state.clipboard.write().await.accept_text(text.to_string())
                         {
                             info!(peer = %client_id, bytes = text.len(), "v1 clipboard received");
+                            state.notify_state_changed();
                             #[cfg(target_os = "linux")]
                             twindesk_os::linux_wayland::spawn_wayland_clipboard_writer(text.to_string());
                         }
@@ -459,6 +440,9 @@ async fn handle_v1_client(
                                     latest = Some(text.to_string());
                                 }
                             }
+                            if latest.is_some() {
+                                state.notify_state_changed();
+                            }
                             #[cfg(target_os = "linux")]
                             if let Some(txt) = latest {
                                 twindesk_os::linux_wayland::spawn_wayland_clipboard_writer(txt);
@@ -474,6 +458,7 @@ async fn handle_v1_client(
                                 && state.clipboard.write().await.accept_png(bytes.clone())
                             {
                                 info!(peer = %client_id, bytes = bytes.len(), "v1 inline PNG clipboard received");
+                                state.notify_state_changed();
                                 #[cfg(target_os = "linux")]
                                 twindesk_os::linux_wayland::spawn_wayland_clipboard_png_writer(bytes);
                             } else {
@@ -519,6 +504,7 @@ async fn handle_v1_client(
                                 }
                                 if state.clipboard.write().await.accept_png(full.clone()) {
                                     info!(peer = %client_id, bytes = full.len(), "v1 chunked PNG clipboard received");
+                                    state.notify_state_changed();
                                     #[cfg(target_os = "linux")]
                                     twindesk_os::linux_wayland::spawn_wayland_clipboard_png_writer(full);
                                 }
@@ -529,7 +515,7 @@ async fn handle_v1_client(
                         if let Some(fid) = msg["id"].as_str()
                             && let Some(out) = out_files.get_mut(fid)
                         {
-                            match fs::read(&out.path) {
+                            match tokio::fs::read(&out.path).await {
                                 Ok(bytes) => {
                                     let mut hasher = Context::new(&SHA256);
                                     hasher.update(&bytes);
@@ -598,10 +584,11 @@ async fn handle_v1_client(
                                 list.truncate(MAX_RECENT_NOTIFS);
                             }
                         }
+                        state.notify_state_changed();
                         #[cfg(target_os = "linux")]
-                        {
+                        tokio::spawn(async move {
                             let _ = twindesk_os::linux_dbus::send_notification("TwinDesk", &summary, &body).await;
-                        }
+                        });
                         #[cfg(not(target_os = "linux"))]
                         let _ = (summary, body);
                     }
@@ -665,6 +652,7 @@ async fn handle_v1_client(
                             let file_ok = sha_ok && fs::rename(&entry.part_path, &entry.final_path).is_ok();
                             if file_ok {
                                 state.received_files.fetch_add(1, Ordering::Relaxed);
+                                state.notify_state_changed();
                                 info!(peer = %client_id, file = %entry.name, "v1 file received and verified");
                                 let _ = ws
                                     .send_json(&json!({
@@ -713,18 +701,130 @@ async fn handle_v1_client(
                     _ => {}
                 }
             }
+            raw_out = phone_tx_rx.recv(), if is_phone => {
+                if let Ok(payload) = raw_out
+                    && let Err(e) = ws.send_text(&payload).await
+                {
+                    break Err(e);
+                }
+            }
+            clip = clip_rx.recv() => {
+                if let Ok(text) = clip
+                    && let Err(e) = ws.send_json(&json!({"t": "clip", "text": text})).await
+                {
+                    break Err(e);
+                }
+            }
+            png = clip_png_rx.recv() => {
+                if let Ok(bytes) = png
+                    && !bytes.is_empty()
+                    && bytes.len() <= MAX_CLIP_IMG_BYTES
+                {
+                    let img_id = random_hex(8);
+                    let chunks: Vec<&[u8]> = bytes.chunks(FILE_CHUNK_RAW).collect();
+                    if ws
+                        .send_json(&json!({
+                            "t": "clip.image",
+                            "id": img_id,
+                            "parts": chunks.len(),
+                            "bytes": bytes.len(),
+                            "mime": "image/png"
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break Err("clip.image header send failed".into());
+                    }
+                    for (idx, chunk) in chunks.into_iter().enumerate() {
+                        if ws
+                            .send_json(&json!({
+                                "t": "clip.image.part",
+                                "id": img_id,
+                                "i": idx,
+                                "data": b64_encode(chunk)
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            send_req = async {
+                match file_send_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(req) = send_req {
+                    match tokio::fs::metadata(&req.path).await {
+                        Ok(meta) => {
+                            let fid = random_hex(8);
+                            let name = req.path.file_name().and_then(|s| s.to_str()).unwrap_or("file.bin").to_string();
+                            let batch = random_hex(8);
+                            let size = meta.len();
+                            out_files.insert(fid.clone(), OutgoingPhoneFile { path: req.path, reply: Some(req.reply) });
+                            let _ = ws.send_json(&json!({
+                                "t": "file.offer",
+                                "id": fid,
+                                "name": name,
+                                "size": size,
+                                "index": 0,
+                                "count": 1,
+                                "drop": "send",
+                                "batch": batch,
+                                "rel": name,
+                                "bytes": size
+                            })).await;
+                        }
+                        Err(e) => {
+                            let _ = req.reply.send(Err(format!("stat file: {e}")));
+                        }
+                    }
+                }
+            }
+            _ = ping_tick.tick() => {
+                let effective_rx = last_rx.max(ws.last_rx_at());
+                let timeout = if peer_idle {
+                    Duration::from_secs(660)
+                } else {
+                    Duration::from_secs(20)
+                };
+                if effective_rx.elapsed() > timeout {
+                    break Err("v1 peer ping timeout".into());
+                }
+                if let Err(e) = ws.flush_pending().await {
+                    break Err(e);
+                }
+                let ping_every = if peer_idle {
+                    Duration::from_secs(300)
+                } else {
+                    Duration::from_secs(1)
+                };
+                if last_ping_sent.elapsed() >= ping_every {
+                    last_ping_sent = Instant::now();
+                    if let Err(e) = ws.send_json(&json!({"t": "ping", "ts": now_unix_ms()})).await {
+                        break Err(e);
+                    }
+                }
+            }
         }
     };
 
     // Only clear connected state if no newer session replaced us!
     if is_phone && state.phone_session_gen.load(Ordering::SeqCst) == session_gen {
         *state.hub_state_json.write().await = None;
+        *state.call_state_json.write().await = None;
+        *state.phone_apps_json.write().await = None;
         let mut ph = state.phone.write().await;
         if let Some(ref mut p) = *ph
             && p.id == client_id
         {
             p.connected = false;
         }
+        drop(ph);
+        state.notify_state_changed();
     }
     result
 }
@@ -837,6 +937,7 @@ async fn handle_v1_pairing(
         });
         *state.pair_decision_tx.lock().await = Some(tx);
     }
+    state.notify_state_changed();
 
     let mut client_confirmed = false;
     let mut host_allowed: Option<bool> = None;
@@ -858,6 +959,7 @@ async fn handle_v1_pairing(
                 if allowed && let Some(ref mut p) = *state.pending_pair.write().await {
                     p.host_allowed = true;
                 }
+                state.notify_state_changed();
             }
             frame = ws.recv_text() => {
                 match frame? {
@@ -870,6 +972,7 @@ async fn handle_v1_pairing(
                                 if let Some(ref mut p) = *state.pending_pair.write().await {
                                     p.client_confirmed = true;
                                 }
+                                state.notify_state_changed();
                             }
                             "pair.cancel" | "bye" => {
                                 clear_pending(state).await;
@@ -924,10 +1027,12 @@ async fn handle_v1_pairing(
     .await?;
 
     info!(id = %client_id, name = %client_name, os = %client_os, "pairing succeeded (saved to paired.json)");
+    state.notify_state_changed();
     Ok(())
 }
 
 async fn clear_pending(state: &Arc<DaemonState>) {
     *state.pending_pair.write().await = None;
     *state.pair_decision_tx.lock().await = None;
+    state.notify_state_changed();
 }

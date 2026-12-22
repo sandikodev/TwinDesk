@@ -99,6 +99,18 @@ impl KvmFsm {
         true
     }
 
+    /// Direct transition from `Home` into `Driving` (used when `kvm_capture` crosses the active edge).
+    pub fn enter_driving(&mut self, peer_id: String, entry_side: EdgeSide) -> u32 {
+        self.next_route = self.next_route.wrapping_add(1).max(1);
+        let route = self.next_route;
+        self.phase = KvmPhase::Driving {
+            peer_id,
+            route,
+            entry_side,
+        };
+        route
+    }
+
     pub fn return_home(&mut self) -> Option<(String, u32)> {
         let prev = std::mem::replace(&mut self.phase, KvmPhase::Home);
         match prev {

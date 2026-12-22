@@ -104,3 +104,25 @@ pub async fn send_notification(app_name: &str, summary: &str, body: &str) -> Res
         .deserialize::<u32>()
         .map_err(|e| format!("invalid Notify reply: {e}"))
 }
+
+/// Requests a Polkit-authorized `/dev/uinput` FD from `twindesk-sysd` (`org.twindesk.System1.OpenUinput`).
+pub async fn open_uinput_via_sysd() -> Result<std::os::fd::OwnedFd, String> {
+    let conn = Connection::system()
+        .await
+        .map_err(|e| format!("system D-Bus unavailable: {e}"))?;
+    let reply = conn
+        .call_method(
+            Some("org.twindesk.System1"),
+            "/org/twindesk/System1",
+            Some("org.twindesk.System1"),
+            "OpenUinput",
+            &(),
+        )
+        .await
+        .map_err(|e| format!("org.twindesk.System1.OpenUinput failed: {e}"))?;
+    let zfd: zbus::zvariant::OwnedFd = reply
+        .body()
+        .deserialize()
+        .map_err(|e| format!("invalid OpenUinput FD reply: {e}"))?;
+    Ok(zfd.into())
+}

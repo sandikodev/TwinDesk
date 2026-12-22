@@ -129,6 +129,13 @@ impl PeerManager {
         Some((peer_id, route))
     }
 
+    pub fn enter_driving(&mut self, peer_id: &str, side: EdgeSide) -> Option<u32> {
+        if !self.peers.contains_key(peer_id) {
+            return None;
+        }
+        Some(self.kvm.enter_driving(peer_id.to_string(), side))
+    }
+
     pub fn return_home(&mut self) -> Option<(String, u32)> {
         self.kvm.return_home()
     }

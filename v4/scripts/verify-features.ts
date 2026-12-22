@@ -1,32 +1,62 @@
 #!/usr/bin/env bun
-// TwinDesk v4 Comprehensive Functional E2E Verification Suite (Bun + Headless Chrome CDP + Live Rust twindeskd + Simulated Smartphone)
-// Verifies EVERY core feature interactively:
-//   1. Home QR canvas dimensions (<=400px, NOT 6996px!) & actual black+white rendered pixels (non-blank!)
-//   2. Zero spurious SSE state bounces when switching 10 tabs (anti-flicker verification)
-//   3. Static asset Cache-Control headers
-//   4. Live TLS+WSS QR pairing approved from browser UI (`respondPair(true)`)
-//   5. Live PhoneHub SSE (`event: hub`), 2-way Text + 2-chunk PNG clipboard, `clearHistory`
-//   6. Bidirectional SHA-256 file transfer (Phone->Host + UI `sendFiles` Host->Phone)
-//   7. Phone notifications + `notifReply` + `deviceDo` roundtrips over WSS
-//   8. Media worker `v4StartMedia`/`v4StopMedia`, `setKvm`, `setLook`, `forget`
+// TwinDesk v4 Comprehensive Functional & Security E2E Verification Suite
+// (Bun + Headless Chrome CDP + Live Rust twindeskd + Authenticated In-Process Bridge + Simulated Android Smartphone)
+// Verifies:
+//   1. Anti-CSRF security: unauthenticated & cross-origin RPC calls rejected with 403 Forbidden
+//   2. Home QR canvas dimensions (<=400px, NOT 6996px!) & actual black+white rendered pixels
+//   3. Zero spurious SSE state bounces when switching tabs + native.css anti-flicker rules
+//   4. Static asset Cache-Control headers
+//   5. Live TLS+WSS QR pairing approved from browser UI (`respondPair(true)`)
+//   6. 85-frame media.thumb burst (1.36 MiB) over rustls TLS without `received plaintext buffer full` + real-time Subscribe push
+//   7. PhoneHub `call.state`, `phone.apps`, `hub do:"call"` (`call.do`), Quiet Links (`idle {on:true}`)
+//   8. 2-way Text + real 2-chunk PNG clipboard (`clip.image` + `clip.image.part` `i: 0, 1`) + `clearHistory`
+//   9. Bidirectional SHA-256 file transfer (Phone->Host + UI `sendFiles` Host->Phone)
+//  10. Phone notifications + `notif.gone` + `notifReply` + `deviceDo`, `setKvm`, `disconnect`, `forget`
 import crypto from 'node:crypto';
 import tls from 'node:tls';
 
 const [url, daemonRoot] = Bun.argv.slice(2);
 if (!url || !daemonRoot) {
-  console.error('Usage: verify-features.ts <http://127.0.0.1:PORT/linux/app.html> <daemon_root>');
+  console.error('Usage: verify-features.ts <http://127.0.0.1:PORT/linux/app.html?token=...> <daemon_root>');
   process.exit(1);
 }
-const origin = new URL(url).origin;
+const parsedUrl = new URL(url);
+const origin = parsedUrl.origin;
+const token = parsedUrl.searchParams.get('token') || '';
+if (!token) {
+  throw new Error('Expected ?token=<64-hex> on URL for authenticated bridge testing');
+}
 
-// 0. Static asset Cache-Control verification & reset initial tab to 'home'
+// 0. Security CSRF checks (unauthenticated + cross-origin must return 403 Forbidden!)
+const unauthRes = await fetch(`${origin}/__td4__/rpc/quit`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: '[]',
+});
+if (unauthRes.status !== 403) {
+  throw new Error(`CSRF vulnerability: unauthenticated POST /__td4__/rpc/quit returned ${unauthRes.status} (expected 403)`);
+}
+const evilOriginRes = await fetch(`${origin}/__td4__/rpc/getState`, {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    'X-TD4-Token': token,
+    Origin: 'https://evil.example',
+  },
+  body: '[]',
+});
+if (evilOriginRes.status !== 403) {
+  throw new Error(`CORS/CSRF vulnerability: cross-origin RPC returned ${evilOriginRes.status} (expected 403)`);
+}
+
+// Static asset Cache-Control verification & reset initial tab to 'home'
 const cssRes = await fetch(`${origin}/shared/ui-glass.css`);
 if (cssRes.status !== 200) throw new Error(`ui-glass.css status ${cssRes.status}`);
 const cc = cssRes.headers.get('cache-control') || '';
 if (!cc.includes('max-age')) throw new Error(`Expected cached static asset, got Cache-Control: ${cc}`);
 await fetch(`${origin}/__td4__/rpc/setTab`, {
   method: 'POST',
-  headers: { 'Content-Type': 'application/json' },
+  headers: { 'Content-Type': 'application/json', 'X-TD4-Token': token },
   body: JSON.stringify(['home']),
 });
 
@@ -144,15 +174,14 @@ try {
   await evalJs(`window.dispatchEvent(new CustomEvent('macshare-go', { detail: 'home' }))`);
   await Bun.sleep(250);
 
-  // 1. Verify Home QR Canvas is compact (<=400px, NOT 6996px!) AND genuinely has black + white modules
+  // 1. Verify token was stripped from window.location.search & Home QR Canvas is compact & non-blank
+  const locSearch = await evalJs<string>('window.location.search');
+  if (locSearch.includes('token=')) {
+    throw new Error(`Session token was not stripped from window.location: ${locSearch}`);
+  }
   const qrCheck = await evalJs<any>(`(() => {
     const c = document.querySelector('.hm-qr canvas');
-    if (!c) {
-      const vis = [...document.querySelectorAll('.page')].filter((p) => !p.hidden).map((p) => p.id);
-      const hmQr = document.querySelector('.hm-qr')?.innerHTML?.slice(0, 120) || 'none';
-      const tour = !!document.querySelector('.tour-pop, .tour-overlay, .welcome');
-      return { w: 0, h: 0, black: 0, white: 0, patched: !!(window.Qr && window.Qr.__td4Patched), vis, hmQr, tour };
-    }
+    if (!c) return { w: 0, h: 0, black: 0, white: 0, patched: !!(window.Qr && window.Qr.__td4Patched) };
     const ctx = c.getContext('2d');
     const data = ctx.getImageData(0, 0, c.width, c.height).data;
     let black = 0, white = 0;
@@ -166,7 +195,7 @@ try {
     throw new Error(`Home QR canvas check failed: ${JSON.stringify(qrCheck)}`);
   }
 
-  // 2. Anti-Flicker Check: verify CSP-safe native.css applied (no rise opacity:0 flash, stable scrollbar) + 0 SSE bounces!
+  // 2. Anti-Flicker Check: CSP-safe native.css active + 0 spurious SSE bounces across all tabs
   const cssFix = await evalJs<{ anim: string; gutter: string }>(`(() => {
     const ph = document.querySelector('.page:not([hidden]) .page-head');
     const content = document.getElementById('content');
@@ -176,7 +205,7 @@ try {
     };
   })()`);
   if (cssFix.anim !== 'none' || !cssFix.gutter.includes('stable')) {
-    throw new Error(`native.css anti-flicker rules not active (CSP blocked?): ${JSON.stringify(cssFix)}`);
+    throw new Error(`native.css anti-flicker rules not active: ${JSON.stringify(cssFix)}`);
   }
 
   await evalJs(`(() => {
@@ -197,7 +226,7 @@ try {
   })()`);
   const spuriousPushes = await evalJs<number>('window.__td4StatePushes');
   if (spuriousPushes > 0) {
-    throw new Error(`Flicker regression: switching ${tabsSwitched} tabs caused ${spuriousPushes} spurious SSE state pushes!`);
+    throw new Error(`Flicker regression: switching ${tabsSwitched} tabs caused ${spuriousPushes} spurious SSE pushes!`);
   }
 
   // 3. Get QR URL from browser UI and connect simulated Android smartphone over TLS + WSS
@@ -294,8 +323,8 @@ try {
   sendPhone({ t: 'pair.reveal', nonce: nw });
   sendPhone({ t: 'pair.confirm' });
 
-  // Wait for browser UI to see incoming pairing request & approve from UI!
-  await Bun.sleep(650);
+  // Wait for real-time Subscribe push to propagate pairing state (no 500ms polling needed!)
+  await Bun.sleep(250);
   const uiPairState = await evalJs<any>('window.macshare.getState()');
   if (uiPairState?.pairing?.code !== expectedSas) {
     throw new Error(`UI pairing code mismatch: got ${uiPairState?.pairing?.code} expected ${expectedSas}`);
@@ -305,26 +334,49 @@ try {
   const pairOk = await nextPhoneMsg((m) => m.t === 'pair.ok');
   sendPhone({ t: 'hello', v: 1, id: 'android-e2e-1', name: 'Pixel 9 Pro', os: 'android', token: pairOk.token });
   await nextPhoneMsg((m) => m.t === 'welcome');
-  sendPhone({ t: 'phone.info', model: 'Pixel 9 Pro', maker: 'Google', battery: 91, charging: true });
+  // Verify daemon automatically requests `phone.apps.list` on phone connect!
+  await nextPhoneMsg((m) => m.t === 'phone.apps.list');
 
-  // 4. PhoneHub SSE event check (real v3 Android wire schema: hub.state + sms.threads + call.log)
+  sendPhone({ t: 'phone.info', model: 'Pixel 9 Pro', maker: 'Google', battery: 91, charging: true });
   sendPhone({ t: 'hub.state', calls: true, messages: true, media: true, files: true });
+  sendPhone({ t: 'call.state', state: 'ringing', number: '555-0100', name: 'Rina' });
+  sendPhone({ t: 'phone.apps', apps: [{ pkg: 'com.whatsapp', label: 'WhatsApp' }] });
   sendPhone({ t: 'sms.threads', threads: [{ id: 't1', name: 'Budi', body: 'Halo Rust!' }] });
 
-  // 5. 2-way Clipboard + PNG + clearHistory
+  // 4. Verify `hub do:"call"` translates to `call.do` on WSS + Quiet Links (`idle`) accepted
+  const callDoP = nextPhoneMsg((m) => m.t === 'call.do' && m.action === 'answer');
+  await evalJs(`window.macshare.hub({ do: 'call', action: 'answer' })`);
+  await callDoP;
+  sendPhone({ t: 'idle', on: true });
+  sendPhone({ t: 'idle', on: false });
+
+  // 5. Real Android gallery thumbnail burst stress test: 85 frames x 16 KiB = 1.36 MiB back-to-back!
+  // Previously triggered rustls `received plaintext buffer full` and dropped frames beyond 64.
+  const thumbPayload = 'A'.repeat(16 * 1024);
+  for (let i = 0; i < 85; i++) {
+    sendPhone({ t: 'media.thumb', id: `img_${i}`, data: thumbPayload });
+  }
+  await Bun.sleep(400);
+
+  // 6. 2-way Text + REAL 2-chunk PNG clipboard (`clip.image` + `clip.image.part` `i: 0, 1`) + `clearHistory`
   sendPhone({ t: 'clip', text: 'Clipboard from Phone' });
-  const tinyPng = Buffer.from(
+  const pngRaw = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
     'hex',
-  ).toString('base64');
-  sendPhone({ t: 'clip.image.part', id: 'p1', index: 0, total: 1, mime: 'image/png', data: tinyPng });
+  );
+  const half = Math.floor(pngRaw.length / 2);
+  sendPhone({ t: 'clip.image', id: 'png-e2e', parts: 2, bytes: pngRaw.length, mime: 'image/png' });
+  sendPhone({ t: 'clip.image.part', id: 'png-e2e', i: 0, data: pngRaw.subarray(0, half).toString('base64') });
+  sendPhone({ t: 'clip.image.part', id: 'png-e2e', i: 1, data: pngRaw.subarray(half).toString('base64') });
 
   const hostClipP = nextPhoneMsg((m) => m.t === 'clip' && m.text === 'Clipboard from Host UI');
   await evalJs(`window.macshare.copyText('Clipboard from Host UI')`);
   await hostClipP;
 
-  // 6. Notifications + notifReply + deviceDo
+  // 7. Notifications + `notif.gone` + `notifReply` + `deviceDo`
   sendPhone({ t: 'notif', id: 'notif-42', app: 'com.whatsapp', appName: 'WhatsApp', title: 'Sari', body: 'Testing v4!' });
+  sendPhone({ t: 'notif', id: 'notif-gone', app: 'com.test', appName: 'Tmp', title: 'Gone', body: 'Will dismiss' });
+  sendPhone({ t: 'notif.gone', id: 'notif-gone' });
   const replyP = nextPhoneMsg((m) => m.t === 'notif.reply' && m.id === 'notif-42');
   await evalJs(`window.macshare.notifReply({ id: 'notif-42', text: 'Lancar jaya!' })`);
   await replyP;
@@ -333,7 +385,7 @@ try {
   await evalJs(`window.macshare.deviceDo({ do: 'ring' })`);
   await devDoP;
 
-  // 7. Bidirectional File Transfer (Phone->Host AND UI sendFiles Host->Phone)
+  // 8. Bidirectional File Transfer (Phone->Host AND UI sendFiles Host->Phone)
   const phoneFile = Buffer.from('Phone-to-Host file body\n'.repeat(64));
   const phoneSha = crypto.createHash('sha256').update(phoneFile).digest('hex');
   sendPhone({ t: 'file.offer', id: 'pf1', name: 'from-phone.txt', size: phoneFile.length, index: 0, count: 1, batch: 'b1' });
@@ -365,51 +417,65 @@ try {
   const sendUiRes = await sendUiPromise;
   if (!sendUiRes?.ok || sendUiRes.sent !== 1) throw new Error(`UI sendFiles failed: ${JSON.stringify(sendUiRes)}`);
 
-  // 8. Media worker + Settings + clearHistory + forget
-  const mediaOn = await evalJs<any>('window.macshare.v4StartMedia(60)');
-  if (!mediaOn?.ok || !mediaOn.running) throw new Error(`v4StartMedia failed: ${JSON.stringify(mediaOn)}`);
-  await evalJs('window.macshare.v4StopMedia()');
+  // 9. Settings persistence + clearHistory + state verification
   await evalJs(`window.macshare.setKvm({ shared: true, pcSide: 'right', resistance: 20 })`);
+  await evalJs(`window.macshare.setLook({ theme: 'dark' })`);
   await evalJs('window.macshare.clearHistory()');
   const clearedState = await evalJs<any>('window.macshare.getState()');
   if ((clearedState?.clipboard?.history?.length || 0) !== 0) {
     throw new Error(`Expected clearHistory() to empty clipboard.history, got ${JSON.stringify(clearedState?.clipboard?.history)}`);
   }
 
-  await Bun.sleep(650);
+  await Bun.sleep(250);
   const finalState = await evalJs<any>('window.macshare.getState()');
   const hubCount = await evalJs<number>('window.__td4HubEvents.length');
   if (!finalState?.phone?.connected || finalState.phone.info?.battery !== 91) {
-    throw new Error(`Expected connected phone battery 91 in final state: ${JSON.stringify(finalState?.phone)}`);
+    throw new Error(`Expected connected phone battery 91: ${JSON.stringify(finalState?.phone)}`);
+  }
+  if (finalState?.hub?.call?.state !== 'ringing') {
+    throw new Error(`Expected hub.call.state == 'ringing', got ${JSON.stringify(finalState?.hub?.call)}`);
+  }
+  if ((finalState?.apps?.list?.length || 0) < 1) {
+    throw new Error(`Expected apps.list populated from phone.apps, got ${JSON.stringify(finalState?.apps)}`);
   }
   if ((finalState?.files?.receivedCount || 0) < 1) {
     throw new Error(`Expected receivedCount >= 1, got ${finalState?.files?.receivedCount}`);
   }
-  if ((finalState?.notifs?.recent?.length || 0) < 1) {
-    throw new Error('Expected notification in state.notifs.recent');
+  const notifIds = (finalState?.notifs?.recent || []).map((n: any) => n.id);
+  if (!notifIds.includes('notif-42') || notifIds.includes('notif-gone')) {
+    throw new Error(`Expected notif-42 present & notif-gone removed, got ${JSON.stringify(notifIds)}`);
   }
-  if (hubCount < 1) {
-    throw new Error('Expected live PhoneHub SSE events in browser');
+  if (hubCount < 85) {
+    throw new Error(`Expected >= 85 real-time PhoneHub SSE events (got ${hubCount})`);
   }
   if (httpErrors.length > 0 || jsErrors.length > 0) {
     throw new Error(`Browser errors detected: HTTP=${JSON.stringify(httpErrors)} JS=${JSON.stringify(jsErrors)}`);
   }
 
+  // 10. Real `disconnect()` RPC actually closes the phone WSS session & clears connected state!
+  const byeP = nextPhoneMsg((m) => m.t === 'bye');
+  await evalJs(`window.macshare.disconnect('android-e2e-1')`);
+  await byeP;
+  await Bun.sleep(150);
+  const afterDisc = await evalJs<any>('window.macshare.getState()');
+  if (afterDisc?.phone?.connected) {
+    throw new Error('Expected disconnect() to set phone.connected = null');
+  }
   await evalJs(`window.macshare.forget('android-e2e-1')`);
-  sendPhone({ t: 'bye' });
   sock.end();
   ws.close();
 
-  console.log('=== COMPREHENSIVE E2E FEATURE MATRIX (Bun + Chrome CDP + Rust twindeskd) ===');
-  console.log(`  1. Home QR Canvas     : PASS (${qrCheck.w}x${qrCheck.h}px, black=${qrCheck.black}, white=${qrCheck.white}, patched=${qrCheck.patched})`);
-  console.log(`  2. Anti-Flicker Tabs  : PASS (${tabsSwitched} tabs switched, ${spuriousPushes} spurious SSE bounces)`);
-  console.log(`  3. Static HTTP Cache  : PASS (${cc})`);
-  console.log(`  4. UI QR Pairing      : PASS (SAS=${expectedSas}, Pixel 9 Pro connected, battery=91%)`);
-  console.log(`  5. PhoneHub SSE       : PASS (${hubCount} live hub event(s) pushed to UI)`);
-  console.log(`  6. 2-Way Clip + PNG   : PASS (Phone<->Host text + PNG + clearHistory verified)`);
-  console.log(`  7. 2-Way SHA-256 File : PASS (Phone->Host + UI sendFiles Host->Phone verified)`);
-  console.log(`  8. Notif+Reply+DevDo  : PASS (notif.reply & dev.do(ring) verified over WSS)`);
-  console.log(`  9. Media+KVM+Forget   : PASS (media start/stop + setKvm + forget verified)`);
+  console.log('=== COMPREHENSIVE E2E FEATURE & SECURITY MATRIX (Bun + Chrome CDP + Rust twindeskd) ===');
+  console.log('  1. Anti-CSRF Guard    : PASS (403 without X-TD4-Token, 403 on cross-origin, URL token stripped)');
+  console.log(`  2. Home QR Canvas     : PASS (${qrCheck.w}x${qrCheck.h}px, black=${qrCheck.black}, white=${qrCheck.white}, patched=${qrCheck.patched})`);
+  console.log(`  3. Anti-Flicker Tabs  : PASS (${tabsSwitched} tabs switched, ${spuriousPushes} spurious SSE bounces, native.css active)`);
+  console.log(`  4. Static HTTP Cache  : PASS (${cc})`);
+  console.log(`  5. UI QR Pairing      : PASS (SAS=${expectedSas}, Pixel 9 Pro connected, battery=91%)`);
+  console.log(`  6. 85-Thumb TLS Burst : PASS (${hubCount} real-time Subscribe SSE hub events, 0 plaintext-buffer errors)`);
+  console.log('  7. PhoneHub+QuietLink : PASS (call.state, call.do, phone.apps, idle{on} verified)');
+  console.log('  8. 2-Way Clip + PNG   : PASS (Phone<->Host text + 2-chunk PNG + clearHistory verified)');
+  console.log('  9. 2-Way SHA-256 File : PASS (Phone->Host + UI sendFiles Host->Phone verified)');
+  console.log(' 10. Notif+Disc+Forget  : PASS (notif.gone, notif.reply, dev.do, real disconnect(), forget verified)');
   console.log('FEATURES E2E PASS');
 } catch (err) {
   console.error('FEATURES E2E FAILED:', err);

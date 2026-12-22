@@ -1,7 +1,7 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
 //! Native Freedesktop `org.kde.StatusNotifierItem` system tray icon over `zbus`.
 //! Works natively with Waybar (Sway/Hyprland), KDE Plasma, GNOME AppIndicator, COSMIC, and XFCE
-//! with zero GTK, zero Electron, and zero C tray libraries.
+//! with zero GTK loaded in tray mode, zero Electron, and zero C tray libraries.
 
 #![cfg(target_os = "linux")]
 
@@ -15,6 +15,8 @@ struct TwinDeskTray {
     title: String,
     tooltip: String,
     icon_name: String,
+    root: Option<PathBuf>,
+    v3_root: Option<PathBuf>,
 }
 
 #[interface(name = "org.kde.StatusNotifierItem")]
@@ -50,9 +52,16 @@ impl TwinDeskTray {
     }
 
     fn activate(&self, _x: i32, _y: i32) {
-        // Launches the on-demand Wayland window when the user clicks the tray icon.
+        // Launches the on-demand native GTK3 + WebKitGTK window with the same --root / --v3-root.
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).spawn();
+            let mut cmd = std::process::Command::new(exe);
+            if let Some(ref r) = self.root {
+                cmd.arg("--root").arg(r);
+            }
+            if let Some(ref v3) = self.v3_root {
+                cmd.arg("--v3-root").arg(v3);
+            }
+            let _ = cmd.spawn();
         }
     }
 
@@ -70,7 +79,8 @@ impl TwinDeskTray {
 pub async fn run_tray(
     title: String,
     tooltip: String,
-    _sock: PathBuf,
+    root: Option<PathBuf>,
+    v3_root: Option<PathBuf>,
     once: bool,
 ) -> Result<(), String> {
     let conn = Connection::session()
@@ -81,6 +91,8 @@ pub async fn run_tray(
         title,
         tooltip,
         icon_name: "network-workgroup".into(),
+        root,
+        v3_root,
     };
     conn.object_server()
         .at("/StatusNotifierItem", item)

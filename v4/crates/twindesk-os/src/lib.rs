@@ -10,16 +10,11 @@ pub mod linux_dbus;
 #[cfg(target_os = "linux")]
 pub mod linux_evdev;
 #[cfg(target_os = "linux")]
-pub mod linux_portal;
-#[cfg(target_os = "linux")]
 pub mod linux_uinput;
 #[cfg(target_os = "linux")]
 pub mod linux_wayland;
 #[cfg(target_os = "linux")]
 pub mod linux_x11;
-
-#[cfg(not(target_os = "linux"))]
-pub mod stub;
 
 pub fn harden_process() {
     #[cfg(target_os = "linux")]
@@ -51,17 +46,6 @@ pub fn lan_broadcast_ipv4() -> Vec<std::net::Ipv4Addr> {
     }
 }
 
-/// Drops ambient privilege acquisition (`PR_SET_NO_NEW_PRIVS=1`) in addition to `PR_SET_DUMPABLE=0`.
-/// Used by sandboxed worker binaries (`twindesk-media`, `twindesk-view`).
-pub fn harden_sandboxed_worker() {
-    harden_process();
-    #[cfg(target_os = "linux")]
-    // SAFETY: `prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)` is a safe process-hardening syscall.
-    unsafe {
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    }
-}
-
 pub async fn detect_stack_summary() -> String {
     #[cfg(target_os = "linux")]
     {
@@ -71,6 +55,6 @@ pub async fn detect_stack_summary() -> String {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        stub::detect_stack_summary()
+        format!("{}/unsupported", std::env::consts::OS)
     }
 }

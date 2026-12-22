@@ -1,5 +1,5 @@
 {
-  description = "TwinDesk v4 — Zero-GC Rust core daemon, CLI, sandboxed media worker, and NixOS/Home Manager modules";
+  description = "TwinDesk v4 — Zero-GC Rust core daemon, CLI, native WebKitGTK UI, and NixOS/Home Manager modules";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -16,11 +16,11 @@
           version = "4.0.0-alpha.1";
           src = ./.;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = [ pkgs.pkg-config ];
-          buildInputs = [ pkgs.wayland pkgs.dbus ];
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
+          buildInputs = [ pkgs.wayland pkgs.dbus pkgs.gtk3 pkgs.webkitgtk_4_1 ];
 
           postInstall = ''
-            # twindeskd, twindesk, and twindesk-ui remain in $out/bin; privileged/sandboxed helpers live in libexec
+            # twindeskd, twindesk, and twindesk-ui remain in $out/bin; privileged helper lives in libexec
             mkdir -p $out/libexec/twindesk \
               $out/lib/systemd/user \
               $out/lib/systemd/system \
@@ -28,7 +28,8 @@
               $out/share/applications \
               $out/lib/udev/rules.d
             mv $out/bin/twindesk-sysd $out/libexec/twindesk/
-            mv $out/bin/twindesk-media $out/libexec/twindesk/
+            wrapProgram $out/bin/twindesk-ui \
+              --prefix LD_LIBRARY_PATH : "${pkgs.lib.makeLibraryPath [ pkgs.gtk3 pkgs.webkitgtk_4_1 pkgs.glib pkgs.wayland ]}"
             substitute packaging/systemd/twindeskd.service $out/lib/systemd/user/twindeskd.service \
               --replace-fail "/usr/bin/twindeskd" "$out/bin/twindeskd"
             substitute packaging/systemd/twindesk-sysd.service $out/lib/systemd/system/twindesk-sysd.service \

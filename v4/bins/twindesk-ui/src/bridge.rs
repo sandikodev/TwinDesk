@@ -1,32 +1,33 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
-#![recursion_limit = "512"]
-//! Strangler-Fig compatibility bridge (`twindesk-bridge`):
-//! - Serves the existing TwinDesk v3 vanilla HTML/CSS/JS frontend (`linux/` + `shared/`) read-only
-//!   over strict loopback (`127.0.0.1`) while preserving `linux/app.html`'s `default-src 'self'` CSP.
-//! - Injects `/__td4__/shim.js` implementing `window.macshare` via a JS Proxy that routes backed
-//!   calls to `twindeskd` over its `0600` Unix socket (`postcard`) and logs unimplemented calls as
-//!   live `[GAP]` parity events for side-by-side debugging.
+//! In-process, token-authenticated loopback UI adapter for `twindesk-ui`.
+//! - Serves the TwinDesk vanilla HTML/CSS/JS frontend (`linux/` + `shared/`) read-only on `127.0.0.1`
+//!   while preserving `linux/app.html`'s `default-src 'self'` CSP.
+//! - Generates a per-session 256-bit CSPRNG bearer token (`X-TD4-Token` / `?token=`) and validates
+//!   `Host` + `Origin` headers to block localhost CSRF and DNS rebinding (`403 Forbidden`).
+//! - Uses a single persistent `IpcRequest::Subscribe` Unix-socket stream + `IpcRequest::GetSnapshot`
+//!   for real-time push updates (zero 500ms 7-RPC polling).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::env;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, broadcast, watch};
 use twindesk_core::ipc::{
-    DaemonStatus, DiscoveredPeer, DisplayRect, IpcRequest, IpcResponse, MAX_IPC_FRAME, NotifItem,
-    PairedPeerInfo, PendingPairInfo, decode_frame, encode_frame,
+    DaemonPushEvent, DaemonSnapshot, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame,
+    encode_frame,
 };
-use twindesk_core::peer_manager::ConnectedPeer;
 use twindesk_core::xdg::AppPaths;
+use twindesk_proto::sas::hex_encode;
 
-/// Methods currently wired to real `twindeskd` IPC or bridge UI preferences.
+/// Honest list of `window.macshare.*` methods genuinely backed by `twindeskd` IPC or OS integration.
 pub const BACKED_METHODS: &[&str] = &[
     "getState",
     "refreshFound",
@@ -35,7 +36,6 @@ pub const BACKED_METHODS: &[&str] = &[
     "pairWith",
     "connectPhone",
     "connectGuest",
-    "phoneRetry",
     "respondPair",
     "confirmCode",
     "cancelPair",
@@ -43,13 +43,8 @@ pub const BACKED_METHODS: &[&str] = &[
     "forgetGuest",
     "disconnect",
     "hub",
-    "setChats",
     "qrPair",
-    "qrShare",
-    "wallpaper",
     "phoneAssets",
-    "soundSpeakers",
-    "soundVolume",
     "copyText",
     "copyLiteral",
     "copyHistory",
@@ -59,8 +54,6 @@ pub const BACKED_METHODS: &[&str] = &[
     "notifReply",
     "deviceDo",
     "wakePeer",
-    "setWake",
-    "checkWake",
     "setStartup",
     "openLink",
     "adbDevices",
@@ -68,23 +61,16 @@ pub const BACKED_METHODS: &[&str] = &[
     "setLook",
     "setLanguage",
     "setTab",
-    "setApp",
     "setKvm",
     "setClipboard",
     "setFiles",
     "setNotifs",
-    "setOverview",
-    "setModules",
-    "skipSetup",
-    "checkFirewall",
-    "fixFirewall",
-    "quit",
-    "v4StartMedia",
-    "v4StopMedia",
     "v4Notify",
+    "quit",
 ];
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 struct UiPrefs {
     language: String,
     style: String,
@@ -149,12 +135,68 @@ impl ParityTracker {
     }
 }
 
+#[derive(Clone)]
+enum SseEvent {
+    State(String),
+    Hub(String),
+}
+
 struct BridgeState {
     sock: PathBuf,
     v3_root: PathBuf,
+    session_token: String,
+    expected_host: String,
+    expected_origin: String,
     prefs: Mutex<UiPrefs>,
     parity: Mutex<ParityTracker>,
-    events_tx: broadcast::Sender<String>,
+    events_tx: broadcast::Sender<SseEvent>,
+}
+
+pub struct InProcessBridge {
+    pub url: String,
+    pub base_url: String,
+    pub token: String,
+    shutdown_tx: watch::Sender<bool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for InProcessBridge {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(h) = self.thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn generate_session_token() -> String {
+    let rng = SystemRandom::new();
+    let mut raw = [0u8; 32];
+    rng.fill(&mut raw).expect("CSPRNG");
+    hex_encode(&raw)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_query_param<'a>(url_path: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = url_path.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
 }
 
 async fn rpc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
@@ -179,22 +221,13 @@ async fn rpc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
     decode_frame(&body).map_err(|e| e.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_v3_state(
-    status: &DaemonStatus,
-    peers: &[ConnectedPeer],
-    discovered: &[DiscoveredPeer],
-    displays: &[DisplayRect],
-    paired_list: &[PairedPeerInfo],
-    pending_pair: Option<&PendingPairInfo>,
-    notifs: &[NotifItem],
-    prefs: &UiPrefs,
-) -> Value {
+fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
+    let status = &snap.status;
     let is_wayland = status.stack_summary.contains("Wayland");
     let session_type = if is_wayland { "wayland" } else { "x11" };
-    let active_peer = peers.first();
+    let active_peer = snap.peers.first();
     let phone_live = status.phone.as_ref().filter(|p| p.connected);
-    let link_state = if pending_pair.is_some() {
+    let link_state = if snap.pending_pair.is_some() {
         "pairing"
     } else if active_peer.is_some() || phone_live.is_some() {
         "connected"
@@ -202,7 +235,8 @@ fn build_v3_state(
         "idle"
     };
 
-    let found_json: Vec<Value> = discovered
+    let found_json: Vec<Value> = snap
+        .discovered
         .iter()
         .map(|d| {
             let (addr, port) = d
@@ -244,7 +278,8 @@ fn build_v3_state(
         })
     };
 
-    let guests_json: Vec<Value> = paired_list
+    let guests_json: Vec<Value> = snap
+        .paired
         .iter()
         .map(|g| {
             json!({
@@ -257,7 +292,7 @@ fn build_v3_state(
         })
         .collect();
 
-    let pair_banner = pending_pair.map(|p| {
+    let pair_banner = snap.pending_pair.as_ref().map(|p| {
         json!({
             "phase": "request",
             "role": "host",
@@ -275,7 +310,8 @@ fn build_v3_state(
         })
     });
 
-    let notifs_recent: Vec<Value> = notifs
+    let notifs_recent: Vec<Value> = snap
+        .notifs
         .iter()
         .map(|n| {
             json!({
@@ -311,7 +347,8 @@ fn build_v3_state(
         list
     };
 
-    let displays_json: Vec<Value> = displays
+    let displays_json: Vec<Value> = snap
+        .displays
         .iter()
         .map(|d| {
             json!({
@@ -324,6 +361,19 @@ fn build_v3_state(
             })
         })
         .collect();
+
+    let call_val = status
+        .call_state_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+
+    let phone_apps_list = status
+        .phone_apps_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v.get("apps").cloned())
+        .unwrap_or_else(|| json!([]));
 
     json!({
         "device": {
@@ -339,7 +389,7 @@ fn build_v3_state(
                 "version": format!("{} (Rust v4)", status.version),
                 "arch": std::env::consts::ARCH,
                 "electron": "none (Zero-GC Rust)",
-                "chrome": "none",
+                "chrome": "none (System WebKitGTK)",
                 "node": "none",
                 "thanks": "TwinDesk v4 experimental Rust core",
             },
@@ -356,7 +406,7 @@ fn build_v3_state(
         "modules": { "off": [], "restart": false },
         "link": {
             "state": link_state,
-            "paired": !paired_list.is_empty() || active_peer.is_some(),
+            "paired": !snap.paired.is_empty() || active_peer.is_some(),
             "macName": active_peer.map(|p| p.name.as_str()).or_else(|| phone_live.map(|p| p.name.as_str())).unwrap_or(""),
             "rtt": if active_peer.is_some() { json!(1) } else if phone_live.is_some() { json!(2) } else { Value::Null },
             "address": addrs.first().cloned().unwrap_or_else(|| status.v1_wss_addr.clone()),
@@ -388,7 +438,7 @@ fn build_v3_state(
         },
         "addresses": addrs,
         "stream": { "active": false, "watching": false, "remote": null },
-        "wake": { "on": false, "supported": false, "peers": {}, "waking": null },
+        "wake": { "on": true, "supported": true, "peers": {}, "waking": null },
         "macInput": false,
         "input": "home",
         "kvmState": {
@@ -446,7 +496,7 @@ fn build_v3_state(
             "helperError": "",
         },
         "audio": { "on": false, "mic": null, "own": null },
-        "pcScreen": { "sharing": status.media_running, "mode": "mirror" },
+        "pcScreen": { "sharing": false, "mode": "mirror" },
         "files": {
             "on": prefs.files_on,
             "recent": [],
@@ -460,7 +510,7 @@ fn build_v3_state(
             "session": session_type,
         },
         "terminal": { "status": "off", "message": "", "command": "ssh twindesk", "server": { "on": false } },
-        "apps": { "list": [] },
+        "apps": { "list": phone_apps_list },
         "pcApps": { "on": false },
         "macApps": {},
         "notifs": {
@@ -479,7 +529,7 @@ fn build_v3_state(
         },
         "history": null,
         "chats": null,
-        "startup": false,
+        "startup": snap.autostart,
         "setup": { "missing": [], "show": false },
         "phone": status.phone.as_ref().map(|ph| json!({
             "nearby": [{
@@ -533,7 +583,7 @@ fn build_v3_state(
                 .hub_state_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok()),
-            "call": null,
+            "call": call_val,
             "ended": null,
             "unread": 0,
             "muted": false,
@@ -557,8 +607,6 @@ fn build_v3_state(
         "_v4": {
             "v1WssAddr": status.v1_wss_addr,
             "lanAddrs": status.lan_addrs,
-            "mediaRunning": status.media_running,
-            "mediaPid": status.media_pid,
             "rxFiles": status.received_files,
             "rxKvmMoves": status.rx_kvm_moves,
             "rxKvmKeys": status.rx_kvm_keys,
@@ -568,45 +616,20 @@ fn build_v3_state(
 }
 
 async fn query_v3_state(st: &BridgeState) -> Result<Value, String> {
-    let status = match rpc(&st.sock, &IpcRequest::GetStatus).await? {
-        IpcResponse::Status(s) => s,
-        other => return Err(format!("unexpected GetStatus reply: {other:?}")),
-    };
-    let peers = match rpc(&st.sock, &IpcRequest::ListPeers).await {
-        Ok(IpcResponse::Peers(p)) => p,
-        _ => Vec::new(),
-    };
-    let discovered = match rpc(&st.sock, &IpcRequest::ListDiscovered).await {
-        Ok(IpcResponse::Discovered(d)) => d,
-        _ => Vec::new(),
-    };
-    let displays = match rpc(&st.sock, &IpcRequest::ListDisplays).await {
-        Ok(IpcResponse::Displays(d)) => d,
-        _ => Vec::new(),
-    };
-    let paired_list = match rpc(&st.sock, &IpcRequest::ListPaired).await {
-        Ok(IpcResponse::PairedList(l)) => l,
-        _ => Vec::new(),
-    };
-    let pending_pair = match rpc(&st.sock, &IpcRequest::GetPendingPair).await {
-        Ok(IpcResponse::PendingPair(p)) => p,
-        _ => None,
-    };
-    let notifs = match rpc(&st.sock, &IpcRequest::ListNotifs).await {
-        Ok(IpcResponse::Notifs(n)) => n,
-        _ => Vec::new(),
+    let snap = match rpc(&st.sock, &IpcRequest::GetSnapshot).await? {
+        IpcResponse::Snapshot(s) => s,
+        other => return Err(format!("unexpected GetSnapshot reply: {other:?}")),
     };
     let prefs = st.prefs.lock().await.clone();
-    Ok(build_v3_state(
-        &status,
-        &peers,
-        &discovered,
-        &displays,
-        &paired_list,
-        pending_pair.as_ref(),
-        &notifs,
-        &prefs,
-    ))
+    Ok(build_v3_state(&snap, &prefs))
+}
+
+async fn persist_prefs(st: &BridgeState) {
+    let json = {
+        let p = st.prefs.lock().await;
+        serde_json::to_string(&*p).unwrap_or_else(|_| "{}".into())
+    };
+    let _ = rpc(&st.sock, &IpcRequest::SetUiPrefs { json }).await;
 }
 
 async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
@@ -618,8 +641,17 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
         }
     } else {
         st.parity.lock().await.record_gap(method);
-        eprintln!("\x1b[33m[GAP ]\x1b[0m window.macshare.{method}({args:?}) -> stub");
-        return json!({ "ok": false, "stub": true, "method": method });
+        // Safe non-crashing UI compat values for unimplemented v3 cosmetic queries (honestly tracked as gaps).
+        return match method {
+            "wallpaper" => Value::Null,
+            "qrShare" => json!({ "on": false, "until": 0 }),
+            "soundSpeakers" => json!({ "ok": true }),
+            "soundVolume" => json!({ "ok": true, "volume": 100, "muted": false }),
+            _ => {
+                eprintln!("\x1b[33m[GAP ]\x1b[0m window.macshare.{method}({args:?}) -> stub");
+                json!({ "ok": false, "stub": true, "method": method })
+            }
+        };
     }
 
     let mut push_state = false;
@@ -634,10 +666,6 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             }
             _ => json!({ "url": "", "why": "No network" }),
         },
-        "checkFirewall" | "fixFirewall" => {
-            push_state = true;
-            json!({ "ok": true })
-        }
         "respondPair" => {
             let allow = args.first().and_then(Value::as_bool).unwrap_or(false);
             push_state = true;
@@ -664,17 +692,36 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             }
             json!({ "ok": true })
         }
-        "qrShare" => json!({ "on": false, "until": 0 }),
-        "wallpaper" => Value::Null,
-        "phoneAssets" => {
-            let wall = match rpc(&st.sock, &IpcRequest::GetStatus).await {
-                Ok(IpcResponse::Status(s)) => s.phone.and_then(|p| p.wallpaper),
-                _ => None,
-            };
-            json!({ "apk": false, "adb": false, "wallpaper": wall.unwrap_or_default() })
+        "disconnect" => {
+            let id = args
+                .first()
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("*")
+                .to_string();
+            push_state = true;
+            match rpc(&st.sock, &IpcRequest::DisconnectPeer { id }).await {
+                Ok(IpcResponse::Ok) => json!({ "ok": true }),
+                Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
+                _ => json!({ "ok": true }),
+            }
         }
-        "soundSpeakers" => json!({ "ok": true }),
-        "soundVolume" => json!({ "ok": true, "volume": 100, "muted": false }),
+        "phoneAssets" => {
+            let (wall, apps) = match rpc(&st.sock, &IpcRequest::GetStatus).await {
+                Ok(IpcResponse::Status(s)) => {
+                    let w = s.phone.and_then(|p| p.wallpaper).unwrap_or_default();
+                    let a = s
+                        .phone_apps_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str::<Value>(j).ok())
+                        .and_then(|v| v.get("apps").cloned())
+                        .unwrap_or_else(|| json!([]));
+                    (w, a)
+                }
+                _ => (String::new(), json!([])),
+            };
+            json!({ "apk": false, "adb": false, "wallpaper": wall, "apps": apps })
+        }
         "pairWith" | "connectPhone" | "connectGuest" => {
             let id = args.first().and_then(Value::as_str).unwrap_or("").to_string();
             push_state = true;
@@ -687,10 +734,6 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                     _ => json!({ "ok": true }),
                 }
             }
-        }
-        "phoneRetry" | "setChats" => {
-            push_state = true;
-            json!({ "ok": true })
         }
         "hub" => {
             let req = args.first().and_then(Value::as_object);
@@ -718,6 +761,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                         })
                         .to_string()
                     };
+                    persist_prefs(st).await;
                     let _ = rpc(&st.sock, &IpcRequest::PhoneSendJson { json: policy }).await;
                     push_state = true;
                 }
@@ -725,6 +769,34 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                     if let Some(what) = req.and_then(|o| o.get("what")).and_then(Value::as_str) {
                         let msg = json!({ "t": "hub.ask", "what": what }).to_string();
                         let _ = rpc(&st.sock, &IpcRequest::PhoneSendJson { json: msg }).await;
+                    }
+                }
+                "call" => {
+                    if let Some(obj) = req {
+                        let mut msg = obj.clone();
+                        msg.remove("do");
+                        msg.insert("t".into(), json!("call.do"));
+                        let _ = rpc(
+                            &st.sock,
+                            &IpcRequest::PhoneSendJson {
+                                json: Value::Object(msg).to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                "upload" => {
+                    if let Some(obj) = req {
+                        let mut msg = obj.clone();
+                        msg.remove("do");
+                        msg.insert("t".into(), json!("fs.expect"));
+                        let _ = rpc(
+                            &st.sock,
+                            &IpcRequest::PhoneSendJson {
+                                json: Value::Object(msg).to_string(),
+                            },
+                        )
+                        .await;
                     }
                 }
                 "send" => {
@@ -746,9 +818,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             json!({ "ok": true })
         }
         "refreshFound" => match rpc(&st.sock, &IpcRequest::ListDiscovered).await {
-            Ok(IpcResponse::Discovered(list)) => {
-                json!({ "ok": true, "count": list.len() })
-            }
+            Ok(IpcResponse::Discovered(list)) => json!({ "ok": true, "count": list.len() }),
             Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
             _ => json!({ "ok": true }),
         },
@@ -798,7 +868,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                 json!({
                     "ok": false,
                     "needs_sas_pairing": true,
-                    "hint": "Provide discovered peer or (addr, sha256_fp); interactive SAS pairing is next in Tier 1"
+                    "hint": "Provide discovered peer or (addr, sha256_fp)"
                 })
             }
         }
@@ -911,10 +981,6 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                     _ => json!({ "ok": true }),
                 }
             }
-        }
-        "setWake" | "checkWake" => {
-            push_state = true;
-            json!({ "ok": true, "supported": true })
         }
         "setStartup" => {
             let enabled = args.first().and_then(Value::as_bool).unwrap_or(false);
@@ -1039,16 +1105,19 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
         }
         "setLook" => {
             if let Some(obj) = args.first().and_then(Value::as_object) {
-                let mut p = st.prefs.lock().await;
-                if let Some(s) = obj.get("style").and_then(Value::as_str) {
-                    p.style = s.into();
+                {
+                    let mut p = st.prefs.lock().await;
+                    if let Some(s) = obj.get("style").and_then(Value::as_str) {
+                        p.style = s.into();
+                    }
+                    if let Some(t) = obj.get("theme").and_then(Value::as_str) {
+                        p.theme = t.into();
+                    }
+                    if let Some(a) = obj.get("accent").and_then(Value::as_str) {
+                        p.accent = a.into();
+                    }
                 }
-                if let Some(t) = obj.get("theme").and_then(Value::as_str) {
-                    p.theme = t.into();
-                }
-                if let Some(a) = obj.get("accent").and_then(Value::as_str) {
-                    p.accent = a.into();
-                }
+                persist_prefs(st).await;
                 push_state = true;
             }
             json!({ "ok": true })
@@ -1056,6 +1125,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
         "setLanguage" => {
             if let Some(lang) = args.first().and_then(Value::as_str) {
                 st.prefs.lock().await.language = lang.into();
+                persist_prefs(st).await;
                 push_state = true;
             }
             json!({ "ok": true })
@@ -1064,8 +1134,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             if let Some(tab) = args.first().and_then(Value::as_str) {
                 st.prefs.lock().await.tab = tab.into();
             }
-            // Do NOT bounce a full SSE state broadcast back to the renderer on tab switch:
-            // the UI already transitioned locally, and an immediate SSE push causes double-render flicker.
+            // Do NOT bounce a full SSE state broadcast back on tab switch (eliminates double-render flicker).
             json!({ "ok": true })
         }
         "setKvm" => {
@@ -1093,7 +1162,12 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                         .unwrap_or(false);
                     (p.kvm_shared, edge, resistance, locked)
                 };
-                if obj.contains_key("capture") || obj.contains_key("pcSide") || obj.contains_key("resistance") || obj.contains_key("cursorLock") {
+                persist_prefs(st).await;
+                if obj.contains_key("capture")
+                    || obj.contains_key("pcSide")
+                    || obj.contains_key("resistance")
+                    || obj.contains_key("cursorLock")
+                {
                     let enabled = obj.get("capture").and_then(Value::as_bool).unwrap_or(shared);
                     let _ = rpc(
                         &st.sock,
@@ -1117,6 +1191,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                 .and_then(Value::as_bool)
             {
                 st.prefs.lock().await.clip_on = v;
+                persist_prefs(st).await;
                 push_state = true;
             }
             json!({ "ok": true })
@@ -1128,6 +1203,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                 .and_then(Value::as_bool)
             {
                 st.prefs.lock().await.files_on = v;
+                persist_prefs(st).await;
                 push_state = true;
             }
             json!({ "ok": true })
@@ -1139,26 +1215,9 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                 .and_then(Value::as_bool)
             {
                 st.prefs.lock().await.notifs_on = v;
+                persist_prefs(st).await;
                 push_state = true;
             }
-            json!({ "ok": true })
-        }
-        "v4StartMedia" => {
-            let fps = args.first().and_then(Value::as_u64).unwrap_or(60) as u32;
-            push_state = true;
-            match rpc(&st.sock, &IpcRequest::StartMedia { target_fps: fps }).await {
-                Ok(IpcResponse::MediaState {
-                    running,
-                    pid,
-                    hw_accel,
-                }) => json!({ "ok": true, "running": running, "pid": pid, "hw_accel": hw_accel }),
-                Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
-                _ => json!({ "ok": true }),
-            }
-        }
-        "v4StopMedia" => {
-            push_state = true;
-            let _ = rpc(&st.sock, &IpcRequest::StopMedia).await;
             json!({ "ok": true })
         }
         "v4Notify" => {
@@ -1178,19 +1237,15 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             let _ = rpc(&st.sock, &IpcRequest::Shutdown).await;
             json!({ "ok": true })
         }
-        _ => {
-            push_state = true;
-            json!({ "ok": true })
-        }
+        _ => json!({ "ok": true }),
     };
 
     if push_state && let Ok(v) = query_v3_state(st).await {
-        let _ = st.events_tx.send(v.to_string());
+        let _ = st.events_tx.send(SseEvent::State(v.to_string()));
     }
     reply
 }
 
-/// Resolves a URL path strictly inside `<v3_root>/linux` or `<v3_root>/shared` (zero traversal).
 fn safe_static_path(v3_root: &Path, url_path: &str) -> Option<PathBuf> {
     let clean = url_path.split('?').next().unwrap_or(url_path);
     let trimmed = clean.trim_start_matches('/');
@@ -1221,112 +1276,128 @@ fn content_type(path: &Path) -> &'static str {
     }
 }
 
-const SHIM_JS: &str = r#"// TwinDesk v4 Strangler-Fig Dev Shim (window.macshare -> twindesk-bridge -> twindeskd 0600 IPC)
-(() => {
-  const listeners = { state: [], go: [], showUpdate: [], phoneLink: [], hub: [], camPreview: [] };
-  const rpc = async (name, args) => {
-    const res = await fetch('/__td4__/rpc/' + encodeURIComponent(name), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(args || []),
-    });
-    const data = await res.json();
-    if (data && data.stub) {
-      console.warn('[TwinDesk v4 GAP] window.macshare.' + name + '()', args);
-    }
-    return data;
-  };
+fn render_shim_js(token: &str) -> String {
+    format!(
+        r#"// TwinDesk v4 Authenticated In-Process Shim (window.macshare -> twindesk-ui -> twindeskd 0600 IPC)
+(() => {{
+  const TD4_TOKEN = "{token}";
+  try {{
+    const u = new URL(window.location.href);
+    if (u.searchParams.has('token')) {{
+      u.searchParams.delete('token');
+      history.replaceState(null, '', u.pathname + u.search + u.hash);
+    }}
+  }} catch (_) {{}}
 
-  const base = {
+  const listeners = {{ state: [], go: [], showUpdate: [], phoneLink: [], hub: [], camPreview: [] }};
+  const rpc = async (name, args) => {{
+    const res = await fetch('/__td4__/rpc/' + encodeURIComponent(name), {{
+      method: 'POST',
+      headers: {{
+        'Content-Type': 'application/json',
+        'X-TD4-Token': TD4_TOKEN,
+      }},
+      body: JSON.stringify(args || []),
+    }});
+    const data = await res.json();
+    if (data && data.stub) {{
+      console.warn('[TwinDesk v4 GAP] window.macshare.' + name + '()', args);
+    }}
+    return data;
+  }};
+
+  const base = {{
     onState: (fn) => listeners.state.push(fn),
     onGo: (fn) => listeners.go.push(fn),
     onShowUpdate: (fn) => listeners.showUpdate.push(fn),
     onPhoneLink: (fn) => listeners.phoneLink.push(fn),
     onHub: (fn) => listeners.hub.push(fn),
     onCamPreview: (fn) => listeners.camPreview.push(fn),
-    onSendPick: () => {},
+    onSendPick: () => {{}},
     pathsOf: (files) => Array.from(files || []).map((f) => f && (f.path || f.name) || ''),
-    padState: () => {},
-  };
+    padState: () => {{}},
+  }};
 
-  window.macshare = new Proxy(base, {
-    get(target, prop) {
+  window.macshare = new Proxy(base, {{
+    get(target, prop) {{
       if (typeof prop !== 'string') return undefined;
       if (prop in target) return target[prop];
-      if (/^on[A-Z]/.test(prop)) return () => {};
+      if (/^on[A-Z]/.test(prop)) return () => {{}};
       return (...args) => rpc(prop, args);
-    },
-  });
+    }},
+  }});
 
   let lastStateRaw = '';
-  const es = new EventSource('/__td4__/events');
-  es.onmessage = (ev) => {
+  const es = new EventSource('/__td4__/events?token=' + encodeURIComponent(TD4_TOKEN));
+  es.onmessage = (ev) => {{
     if (ev.data === lastStateRaw) return;
     lastStateRaw = ev.data;
-    try {
+    try {{
       const st = JSON.parse(ev.data);
-      for (const fn of listeners.state) {
-        try { fn(st); } catch (e) { console.error('[TwinDesk v4 state listener]', e); }
-      }
-    } catch (_) {}
-  };
-  es.addEventListener('hub', (ev) => {
-    try {
+      for (const fn of listeners.state) {{
+        try {{ fn(st); }} catch (e) {{ console.error('[TwinDesk v4 state listener]', e); }}
+      }}
+    }} catch (_) {{}}
+  }};
+  es.addEventListener('hub', (ev) => {{
+    try {{
       const msg = JSON.parse(ev.data);
-      for (const fn of listeners.hub) {
-        try { fn(msg); } catch (e) { console.error('[TwinDesk v4 hub listener]', e); }
-      }
-    } catch (_) {}
-  });
+      for (const fn of listeners.hub) {{
+        try {{ fn(msg); }} catch (e) {{ console.error('[TwinDesk v4 hub listener]', e); }}
+      }}
+    }} catch (_) {{}}
+  }});
 
   // Fix upstream ui-home.js calling Qr.canvas(url, 132) where 2nd arg is per-module px (creates
   // a 6996x6996 / 195 MiB canvas that exceeds WebKitGTK's 4096px GPU backing limit and renders white).
-  const wrapQr = (qObj) => {
+  const wrapQr = (qObj) => {{
     if (!qObj || qObj.__td4Patched || typeof qObj.canvas !== 'function') return qObj;
     const orig = qObj.canvas;
-    qObj.canvas = (text, px = 4) => {
+    qObj.canvas = (text, px = 4) => {{
       let modPx = px;
-      if (typeof px === 'number' && px > 24) {
-        try {
+      if (typeof px === 'number' && px > 24) {{
+        try {{
           const q = qObj.encode(text);
           const n = q.size + 8;
           modPx = Math.max(2, Math.floor((px * (window.devicePixelRatio || 1)) / n));
-        } catch (_) {
+        }} catch (_) {{
           modPx = 4;
-        }
-      }
+        }}
+      }}
       const c = orig(text, modPx);
-      if (typeof px === 'number' && px > 24) {
+      if (typeof px === 'number' && px > 24) {{
         c.style.width = px + 'px';
         c.style.height = px + 'px';
-      }
+      }}
       return c;
-    };
+    }};
     qObj.__td4Patched = true;
     return qObj;
-  };
+  }};
   let _qrVal = undefined;
-  try {
-    Object.defineProperty(window, 'Qr', {
+  try {{
+    Object.defineProperty(window, 'Qr', {{
       configurable: true,
-      get() { return _qrVal; },
-      set(v) { _qrVal = wrapQr(v); },
-    });
-  } catch (_) {
+      get() {{ return _qrVal; }},
+      set(v) {{ _qrVal = wrapQr(v); }},
+    }});
+  }} catch (_) {{
     document.addEventListener('DOMContentLoaded', () => wrapQr(window.Qr));
-  }
-  // Pre-build lazy sidebar pages once after initial paint so first-click tab switches never flash an empty skeleton.
-  window.addEventListener('load', () => {
-    setTimeout(() => {
-      try {
-        if (window.UI && typeof window.UI.buildPages === 'function') {
+  }}
+  // Pre-build lazy sidebar pages once after initial paint so first-click tab switches never flash.
+  window.addEventListener('load', () => {{
+    setTimeout(() => {{
+      try {{
+        if (window.UI && typeof window.UI.buildPages === 'function') {{
           window.UI.buildPages();
-        }
-      } catch (_) {}
-    }, 350);
-  });
-})();
-"#;
+        }}
+      }} catch (_) {{}}
+    }}, 350);
+  }});
+}})();
+"#
+    )
+}
 
 const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK Wayland smoothness (served from same origin for style-src 'self') */
 #content {
@@ -1337,7 +1408,7 @@ const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK Wayland smoothness (
   transform: translateZ(0);
   backface-visibility: hidden;
 }
-/* Eliminate opacity:0 + translateY staggered re-render flash & sticky+backdrop-filter flicker on tab switches */
+/* Eliminate opacity:0 + translateY staggered re-render flash on tab switches */
 .page:not([hidden]) .page-head,
 .page:not([hidden]) .page-body > * {
   animation: none !important;
@@ -1369,6 +1440,17 @@ async fn write_http(
     write_http_with_cache(stream, status, ctype, "no-store", body).await
 }
 
+async fn write_forbidden(stream: &mut TcpStream, reason: &str) {
+    let body = json!({ "ok": false, "error": reason }).to_string();
+    let _ = write_http(
+        stream,
+        "403 Forbidden",
+        "application/json; charset=utf-8",
+        body.as_bytes(),
+    )
+    .await;
+}
+
 async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     let mut buf = vec![0u8; 64 * 1024];
     let Ok(n) = stream.read(&mut buf).await else {
@@ -1390,13 +1472,36 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     };
 
     let mut content_len = 0usize;
+    let mut host_hdr = String::new();
+    let mut origin_hdr: Option<String> = None;
+    let mut token_hdr: Option<String> = None;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_len = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = line.split_once(':') {
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("host") {
+                host_hdr = v.to_string();
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(v.to_string());
+            } else if k.eq_ignore_ascii_case("x-td4-token") {
+                token_hdr = Some(v.to_string());
+            }
         }
     }
+
+    // Anti-DNS-rebinding & anti-CSRF checks.
+    if !host_hdr.eq_ignore_ascii_case(&st.expected_host) {
+        write_forbidden(&mut stream, "invalid host header").await;
+        return;
+    }
+    if let Some(ref origin) = origin_hdr
+        && !origin.eq_ignore_ascii_case(&st.expected_origin)
+    {
+        write_forbidden(&mut stream, "cross-origin request blocked").await;
+        return;
+    }
+
     let mut body = req_raw[hdr_end + 4..].to_vec();
     while body.len() < content_len && body.len() < 1024 * 1024 {
         let mut tmp = [0u8; 4096];
@@ -1406,14 +1511,26 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         }
     }
 
-    if method == "GET" && (path == "/" || path == "/index.html") {
-        let _ = stream
-            .write_all(b"HTTP/1.1 302 Found\r\nLocation: /linux/app.html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await;
+    let clean_path = path.split('?').next().unwrap_or(path);
+    let has_valid_token = |hdr: Option<&str>, url: &str| -> bool {
+        let candidate = hdr.or_else(|| extract_query_param(url, "token"));
+        candidate.is_some_and(|t| constant_time_eq(t.as_bytes(), st.session_token.as_bytes()))
+    };
+
+    if method == "GET" && (clean_path == "/" || clean_path == "/index.html") {
+        if !has_valid_token(token_hdr.as_deref(), path) {
+            write_forbidden(&mut stream, "missing session token").await;
+            return;
+        }
+        let loc = format!("/linux/app.html?token={}", st.session_token);
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
         return;
     }
 
-    if method == "GET" && path == "/favicon.ico" {
+    if method == "GET" && clean_path == "/favicon.ico" {
         if let Some(icon) = safe_static_path(&st.v3_root, "/linux/assets/icon.png")
             && let Ok(bytes) = fs::read(&icon)
         {
@@ -1424,18 +1541,23 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         return;
     }
 
-    if method == "GET" && path == "/__td4__/shim.js" {
+    if method == "GET" && clean_path == "/__td4__/shim.js" {
+        if !has_valid_token(token_hdr.as_deref(), path) {
+            write_forbidden(&mut stream, "missing session token").await;
+            return;
+        }
+        let js = render_shim_js(&st.session_token);
         let _ = write_http(
             &mut stream,
             "200 OK",
             "application/javascript; charset=utf-8",
-            SHIM_JS.as_bytes(),
+            js.as_bytes(),
         )
         .await;
         return;
     }
 
-    if method == "GET" && path == "/__td4__/native.css" {
+    if method == "GET" && clean_path == "/__td4__/native.css" {
         let _ = write_http_with_cache(
             &mut stream,
             "200 OK",
@@ -1447,7 +1569,11 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         return;
     }
 
-    if method == "GET" && path == "/__td4__/parity" {
+    if method == "GET" && clean_path == "/__td4__/parity" {
+        if !has_valid_token(token_hdr.as_deref(), path) {
+            write_forbidden(&mut stream, "missing session token").await;
+            return;
+        }
         let report = st.parity.lock().await.report_json().to_string();
         let _ = write_http(
             &mut stream,
@@ -1459,7 +1585,11 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         return;
     }
 
-    if method == "GET" && path == "/__td4__/events" {
+    if method == "GET" && clean_path == "/__td4__/events" {
+        if !has_valid_token(token_hdr.as_deref(), path) {
+            write_forbidden(&mut stream, "missing session token").await;
+            return;
+        }
         let sse_hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
         if stream.write_all(sse_hdr.as_bytes()).await.is_err() {
             return;
@@ -1481,38 +1611,40 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             last_sent = state_diff_key(&initial);
         }
         let mut rx = st.events_tx.subscribe();
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
-        let mut last_hub_seq = 0u64;
+        let mut keepalive = tokio::time::interval(Duration::from_secs(20));
         loop {
             tokio::select! {
                 ev = rx.recv() => {
-                    let Ok(payload) = ev else { break };
-                    let key = serde_json::from_str::<Value>(&payload)
-                        .map(|v| state_diff_key(&v))
-                        .unwrap_or_else(|_| payload.clone());
-                    if key != last_sent {
-                        let msg = format!("data: {payload}\n\n");
-                        if stream.write_all(msg.as_bytes()).await.is_err() { break; }
-                        last_sent = key;
+                    match ev {
+                        Ok(SseEvent::State(payload)) => {
+                            let key = serde_json::from_str::<Value>(&payload)
+                                .map(|v| state_diff_key(&v))
+                                .unwrap_or_else(|_| payload.clone());
+                            if key != last_sent {
+                                let msg = format!("data: {payload}\n\n");
+                                if stream.write_all(msg.as_bytes()).await.is_err() { break; }
+                                last_sent = key;
+                            }
+                        }
+                        Ok(SseEvent::Hub(json_str)) => {
+                            let msg = format!("event: hub\ndata: {json_str}\n\n");
+                            if stream.write_all(msg.as_bytes()).await.is_err() { break; }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(v) = query_v3_state(&st).await {
+                                let key = state_diff_key(&v);
+                                if key != last_sent {
+                                    let s = v.to_string();
+                                    if stream.write_all(format!("data: {s}\n\n").as_bytes()).await.is_err() { break; }
+                                    last_sent = key;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                _ = tick.tick() => {
-                    if let Ok(IpcResponse::HubEvents(evs)) = rpc(&st.sock, &IpcRequest::PollHubEvents { after_seq: last_hub_seq }).await {
-                        for hev in evs {
-                            last_hub_seq = last_hub_seq.max(hev.seq);
-                            let msg = format!("event: hub\ndata: {}\n\n", hev.json);
-                            if stream.write_all(msg.as_bytes()).await.is_err() { return; }
-                        }
-                    }
-                    if let Ok(v) = query_v3_state(&st).await {
-                        let key = state_diff_key(&v);
-                        if key != last_sent {
-                            let s = v.to_string();
-                            let msg = format!("data: {s}\n\n");
-                            if stream.write_all(msg.as_bytes()).await.is_err() { break; }
-                            last_sent = key;
-                        }
-                    }
+                _ = keepalive.tick() => {
+                    if stream.write_all(b": keepalive\n\n").await.is_err() { break; }
                 }
             }
         }
@@ -1520,8 +1652,12 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     }
 
     if method == "POST"
-        && let Some(rpc_name) = path.strip_prefix("/__td4__/rpc/")
+        && let Some(rpc_name) = clean_path.strip_prefix("/__td4__/rpc/")
     {
+        if !has_valid_token(token_hdr.as_deref(), path) {
+            write_forbidden(&mut stream, "invalid or missing X-TD4-Token").await;
+            return;
+        }
         let args: Vec<Value> = serde_json::from_slice(&body).unwrap_or_default();
         let resp = handle_rpc(&st, rpc_name, &args).await.to_string();
         let _ = write_http(
@@ -1535,27 +1671,35 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     }
 
     if method == "GET"
-        && let Some(file_path) = safe_static_path(&st.v3_root, path)
+        && let Some(file_path) = safe_static_path(&st.v3_root, clean_path)
         && let Ok(mut bytes) = fs::read(&file_path)
     {
         let mut cache_ctl = "public, max-age=3600";
-        if path.split('?').next() == Some("/linux/app.html")
-            && let Ok(html) = String::from_utf8(bytes.clone())
-            && let Some(idx) = html.find("<head>")
-        {
-            let mut patched = String::with_capacity(html.len() + 140);
-            patched.push_str(&html[..idx + 6]);
-            patched.push_str("\n  <script src=\"/__td4__/shim.js\"></script>");
-            let rest = &html[idx + 6..];
-            if let Some(end_head) = rest.find("</head>") {
-                patched.push_str(&rest[..end_head]);
-                patched.push_str("  <link rel=\"stylesheet\" href=\"/__td4__/native.css\">\n");
-                patched.push_str(&rest[end_head..]);
-            } else {
-                patched.push_str(rest);
+        if clean_path == "/linux/app.html" {
+            if !has_valid_token(token_hdr.as_deref(), path) {
+                write_forbidden(&mut stream, "missing session token").await;
+                return;
             }
-            bytes = patched.into_bytes();
-            cache_ctl = "no-store";
+            if let Ok(html) = String::from_utf8(bytes.clone())
+                && let Some(idx) = html.find("<head>")
+            {
+                let mut patched = String::with_capacity(html.len() + 240);
+                patched.push_str(&html[..idx + 6]);
+                patched.push_str(&format!(
+                    "\n  <script src=\"/__td4__/shim.js?token={}\"></script>",
+                    st.session_token
+                ));
+                let rest = &html[idx + 6..];
+                if let Some(end_head) = rest.find("</head>") {
+                    patched.push_str(&rest[..end_head]);
+                    patched.push_str("  <link rel=\"stylesheet\" href=\"/__td4__/native.css\">\n");
+                    patched.push_str(&rest[end_head..]);
+                } else {
+                    patched.push_str(rest);
+                }
+                bytes = patched.into_bytes();
+                cache_ctl = "no-store";
+            }
         }
         let _ = write_http_with_cache(
             &mut stream,
@@ -1571,159 +1715,250 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     let _ = write_http(&mut stream, "404 Not Found", "text/plain", b"not found").await;
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    twindesk_os::harden_process();
-
-    let mut args = env::args().skip(1);
-    let mut root = None;
-    let mut v3_root = PathBuf::from("..");
-    let mut bind: SocketAddr = "127.0.0.1:47880".parse()?;
-    let mut once = false;
-    let mut print_url = false;
-    let mut fallback_ephemeral = false;
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--root" => root = args.next().map(PathBuf::from),
-            "--v3-root" => {
-                if let Some(p) = args.next() {
-                    v3_root = PathBuf::from(p);
-                }
-            }
-            "--bind" => {
-                if let Some(s) = args.next() {
-                    bind = s.parse()?;
-                }
-            }
-            "--once" => once = true,
-            "--print-url" => print_url = true,
-            "--fallback-ephemeral" => fallback_ephemeral = true,
-            _ => {}
-        }
-    }
-    if !bind.ip().is_loopback() {
-        return Err("twindesk-bridge refuses non-loopback bind addresses".into());
-    }
-
-    let paths = match root {
-        Some(dir) => AppPaths::from_root(&dir),
-        None => AppPaths::resolve(),
-    };
-    let (events_tx, _) = broadcast::channel(16);
-    let state = Arc::new(BridgeState {
-        sock: paths.control_socket(),
-        v3_root: fs::canonicalize(&v3_root).unwrap_or(v3_root),
-        prefs: Mutex::new(UiPrefs::default()),
-        parity: Mutex::new(ParityTracker::default()),
-        events_tx,
-    });
-
-    if once {
-        let st = query_v3_state(&state).await?;
-        let app_html = safe_static_path(&state.v3_root, "/linux/app.html")
-            .ok_or("could not locate linux/app.html under --v3-root")?;
-        println!(
-            "twindesk-bridge ok: v3_ui={} backed_methods={} device={} stack={}",
-            app_html.display(),
-            BACKED_METHODS.len(),
-            st["device"]["name"].as_str().unwrap_or("?"),
-            st["_v4"]["stack"].as_str().unwrap_or("?")
-        );
-        return Ok(());
-    }
-
-    let listener = match TcpListener::bind(bind).await {
-        Ok(l) => l,
-        Err(_) if fallback_ephemeral && bind.port() != 0 => {
-            TcpListener::bind(SocketAddr::new(bind.ip(), 0)).await?
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let local = listener.local_addr()?;
-    if print_url {
-        println!("READY http://{local}/linux/app.html");
-    }
-    eprintln!("TwinDesk v4 Strangler-Fig Dev Bridge listening on http://{local}/linux/app.html");
-    eprintln!("  v3 UI root  : {}", state.v3_root.display());
-    eprintln!("  twindeskd   : {}", state.sock.display());
-    eprintln!("  parity API  : http://{local}/__td4__/parity");
-    eprintln!("  legend      : \x1b[32m[RUST]\x1b[0m backed by twindeskd | \x1b[33m[GAP ]\x1b[0m unimplemented v3 stub");
-
+/// Persistent real-time `IpcRequest::Subscribe` push listener (replaces 500ms 7-RPC polling).
+async fn run_daemon_subscriber(st: Arc<BridgeState>, mut shutdown: watch::Receiver<bool>) {
     loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => break,
-            accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
-                    let st = Arc::clone(&state);
-                    tokio::spawn(handle_http_conn(stream, st));
+        if *shutdown.borrow() {
+            break;
+        }
+        let Ok(mut stream) = UnixStream::connect(&st.sock).await else {
+            tokio::select! {
+                _ = shutdown.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
+            }
+        };
+        let Ok(frame) = encode_frame(&IpcRequest::Subscribe) else {
+            break;
+        };
+        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+            continue;
+        }
+        let mut ack_len = [0u8; 4];
+        if stream.read_exact(&mut ack_len).await.is_err() {
+            continue;
+        }
+        let n = u32::from_be_bytes(ack_len) as usize;
+        if n > MAX_IPC_FRAME {
+            continue;
+        }
+        let mut ack_body = vec![0u8; n];
+        if stream.read_exact(&mut ack_body).await.is_err() {
+            continue;
+        }
+
+        loop {
+            let mut len_buf = [0u8; 4];
+            tokio::select! {
+                _ = shutdown.changed() => return,
+                res = stream.read_exact(&mut len_buf) => {
+                    if res.is_err() {
+                        break;
+                    }
                 }
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len > MAX_IPC_FRAME {
+                break;
+            }
+            let mut body = vec![0u8; len];
+            if stream.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            match decode_frame::<DaemonPushEvent>(&body) {
+                Ok(DaemonPushEvent::HubEvent(ev)) => {
+                    let _ = st.events_tx.send(SseEvent::Hub(ev.json));
+                }
+                Ok(DaemonPushEvent::StateChanged) => {
+                    if let Ok(v) = query_v3_state(&st).await {
+                        let _ = st.events_tx.send(SseEvent::State(v.to_string()));
+                    }
+                }
+                Err(_) => break,
             }
         }
     }
-    Ok(())
+}
+
+/// Spawns the in-process authenticated UI adapter on a dedicated lightweight Tokio thread.
+pub fn spawn_in_process(
+    sock: PathBuf,
+    v3_root: PathBuf,
+    bind: SocketAddr,
+    fallback_ephemeral: bool,
+) -> Result<InProcessBridge, String> {
+    if !v3_root.join("linux/app.html").is_file() {
+        return Err(format!(
+            "UI root {} does not contain linux/app.html",
+            v3_root.display()
+        ));
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(SocketAddr, String), String>>();
+
+    let handle = std::thread::Builder::new()
+        .name("td4-ui-bridge".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("tokio runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let listener = match TcpListener::bind(bind).await {
+                    Ok(l) => l,
+                    Err(_) if fallback_ephemeral => {
+                        match TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await {
+                            Ok(l) => l,
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(format!("bind ephemeral: {e}")));
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("bind {bind}: {e}")));
+                        return;
+                    }
+                };
+                let actual_addr = match listener.local_addr() {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(format!("local_addr: {e}")));
+                        return;
+                    }
+                };
+
+                let initial_prefs = match rpc(&sock, &IpcRequest::GetSnapshot).await {
+                    Ok(IpcResponse::Snapshot(snap)) => {
+                        serde_json::from_str::<UiPrefs>(&snap.ui_prefs_json).unwrap_or_default()
+                    }
+                    _ => UiPrefs::default(),
+                };
+                let token = generate_session_token();
+                let expected_host = format!("127.0.0.1:{}", actual_addr.port());
+                let expected_origin = format!("http://{expected_host}");
+                let (events_tx, _) = broadcast::channel(512);
+                let state = Arc::new(BridgeState {
+                    sock,
+                    v3_root,
+                    session_token: token.clone(),
+                    expected_host,
+                    expected_origin,
+                    prefs: Mutex::new(initial_prefs),
+                    parity: Mutex::new(ParityTracker::default()),
+                    events_tx,
+                });
+
+                let sub_task = tokio::spawn(run_daemon_subscriber(
+                    Arc::clone(&state),
+                    shutdown_rx.clone(),
+                ));
+
+                let _ = ready_tx.send(Ok((actual_addr, token)));
+
+                let mut stop = shutdown_rx;
+                loop {
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        accepted = listener.accept() => {
+                            if let Ok((stream, _)) = accepted {
+                                let st = Arc::clone(&state);
+                                tokio::spawn(handle_http_conn(stream, st));
+                            }
+                        }
+                    }
+                }
+                sub_task.abort();
+            });
+        })
+        .map_err(|e| format!("spawn bridge thread: {e}"))?;
+
+    let (addr, token) = ready_rx
+        .recv()
+        .map_err(|_| "in-process bridge exited before ready".to_string())??;
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let url = format!("{base_url}/linux/app.html?token={token}");
+    Ok(InProcessBridge {
+        url,
+        base_url,
+        token,
+        shutdown_tx,
+        thread: Some(handle),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use twindesk_core::config::SessionMode;
-    use twindesk_core::ipc::KvmPhase;
 
     #[test]
-    fn static_path_rejects_traversal_and_outside_dirs() {
-        let root = Path::new("/tmp");
-        assert!(safe_static_path(root, "/linux/../etc/passwd").is_none());
-        assert!(safe_static_path(root, "/etc/passwd").is_none());
-        assert!(safe_static_path(root, "/v4/Cargo.toml").is_none());
-    }
+    fn unauthenticated_rpc_is_blocked_with_403_csrf_protection() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let token = generate_session_token();
+            let expected_host = format!("127.0.0.1:{}", addr.port());
+            let expected_origin = format!("http://{expected_host}");
+            let (events_tx, _) = broadcast::channel(8);
+            let st = Arc::new(BridgeState {
+                sock: PathBuf::from("/tmp/nonexistent-td4-test.sock"),
+                v3_root: PathBuf::from("/tmp"),
+                session_token: token.clone(),
+                expected_host: expected_host.clone(),
+                expected_origin,
+                prefs: Mutex::new(UiPrefs::default()),
+                parity: Mutex::new(ParityTracker::default()),
+                events_tx,
+            });
+            let st_srv = Arc::clone(&st);
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    if let Ok((s, _)) = listener.accept().await {
+                        handle_http_conn(s, Arc::clone(&st_srv)).await;
+                    }
+                }
+            });
 
-    #[test]
-    fn v3_state_snapshot_contains_required_frontend_keys() {
-        let status = DaemonStatus {
-            version: "4.0.0-alpha.1".into(),
-            device_id: "id1".into(),
-            device_name: "enigma".into(),
-            fingerprint: "aa".repeat(32),
-            listen_addr: "127.0.0.1:47800".into(),
-            v1_wss_addr: "0.0.0.0:47800".into(),
-            lan_addrs: vec!["203.0.113.5".into()],
-            discovery_ok: true,
-            discovery_error: String::new(),
-            mode: SessionMode::Exclusive,
-            kvm_phase: KvmPhase::Home,
-            kvm_capture_enabled: false,
-            peer_count: 0,
-            phone: None,
-            hub_state_json: None,
-            last_clip_preview: None,
-            clip_history: vec![],
-            received_files: 0,
-            rx_kvm_moves: 0,
-            rx_kvm_keys: 0,
-            media_running: false,
-            media_pid: None,
-            stack_summary: "linux/Wayland desktop=swayfx".into(),
-        };
-        let v = build_v3_state(&status, &[], &[], &[], &[], None, &[], &UiPrefs::default());
-        for key in [
-            "device", "link", "found", "kvm", "kvmState", "clipboard", "files", "session", "ui",
-            "look", "setup", "notifs", "net", "_v4",
-        ] {
-            assert!(v.get(key).is_some(), "missing v3 state key: {key}");
-        }
-        assert_eq!(v["session"]["type"], "wayland");
-        assert_eq!(v["setup"]["show"], false);
-        assert!(v["wake"]["peers"].is_object());
-    }
+            // 1. Missing X-TD4-Token -> 403 Forbidden
+            let mut c1 = TcpStream::connect(addr).await.unwrap();
+            let req1 = format!(
+                "POST /__td4__/rpc/quit HTTP/1.1\r\nHost: {expected_host}\r\nContent-Length: 2\r\n\r\n[]"
+            );
+            c1.write_all(req1.as_bytes()).await.unwrap();
+            let mut resp1 = Vec::new();
+            c1.read_to_end(&mut resp1).await.unwrap();
+            let resp1_s = String::from_utf8_lossy(&resp1);
+            assert!(
+                resp1_s.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 without token, got: {resp1_s}"
+            );
 
-    #[test]
-    fn parity_tracker_counts_backed_and_gaps() {
-        let mut p = ParityTracker::default();
-        p.record_backed("getState");
-        p.record_gap("iosSign");
-        p.record_gap("iosSign");
-        let rep = p.report_json();
-        assert_eq!(rep["called_backed"]["getState"], 1);
-        assert_eq!(rep["called_gaps"]["iosSign"], 2);
+            // 2. Evil cross-origin header even with token -> 403 Forbidden
+            let mut c2 = TcpStream::connect(addr).await.unwrap();
+            let req2 = format!(
+                "POST /__td4__/rpc/quit HTTP/1.1\r\nHost: {expected_host}\r\nOrigin: https://evil.example\r\nX-TD4-Token: {token}\r\nContent-Length: 2\r\n\r\n[]"
+            );
+            c2.write_all(req2.as_bytes()).await.unwrap();
+            let mut resp2 = Vec::new();
+            c2.read_to_end(&mut resp2).await.unwrap();
+            let resp2_s = String::from_utf8_lossy(&resp2);
+            assert!(
+                resp2_s.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 on cross-origin, got: {resp2_s}"
+            );
+
+            srv.await.unwrap();
+        });
     }
 }

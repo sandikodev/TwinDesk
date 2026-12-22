@@ -1,22 +1,25 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
+#![recursion_limit = "512"]
 //! Native desktop UI host (`twindesk-ui`) — Hybrid Stage 1:
 //! - Launches a native GTK3 + WebKitGTK 4.1 desktop window (0 Electron, 0 Node.js, 0 Chromium)
-//!   rendering the 100% original TwinDesk UI (`linux/app.html` + `shared/ui-*.js`) directly on top
-//!   of the zero-GC Rust `twindeskd` daemon (`0600` binary Unix socket IPC).
-//! - Automatically spawns and tears down a private ephemeral loopback `twindesk-bridge` child
-//!   process so users never need to open a browser or pass manual URLs.
-//! - Also provides `--tray` (`org.kde.StatusNotifierItem` via `zbus`) and `--once` for CI/smoke.
+//!   rendering the TwinDesk UI (`linux/app.html` + `shared/ui-*.js`) directly on top of the
+//!   zero-GC Rust `twindeskd` daemon (`0600` binary Unix socket IPC).
+//! - Embeds the token-authenticated, push-driven (`Subscribe` + `GetSnapshot`) UI adapter
+//!   **in-process** (zero extra child process, zero localhost CSRF).
+//! - Also provides `--tray` (`org.kde.StatusNotifierItem` via `zbus`), `--dev-http <addr>`
+//!   for browser/CDP E2E debugging, and `--once` for CI/smoke verification.
 
+mod bridge;
 #[cfg(target_os = "linux")]
 mod tray;
 #[cfg(target_os = "linux")]
 mod webview;
 
 use std::env;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 
 use twindesk_core::ipc::{
     DaemonStatus, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame, encode_frame,
@@ -51,20 +54,6 @@ fn fetch_status(sock: &Path) -> Result<DaemonStatus, String> {
     }
 }
 
-fn resolve_bridge_bin() -> PathBuf {
-    if let Ok(exe) = env::current_exe() {
-        let sibling = exe.with_file_name("twindesk-bridge");
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    let libexec = PathBuf::from("/usr/libexec/twindesk/twindesk-bridge");
-    if libexec.is_file() {
-        return libexec;
-    }
-    PathBuf::from("twindesk-bridge")
-}
-
 fn resolve_v3_root(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(p) = explicit {
         if p.join("linux/app.html").is_file() {
@@ -85,7 +74,11 @@ fn resolve_v3_root(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     {
         candidates.push(dir.join("../share/twindesk/ui"));
     }
-    if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(|p| p.parent()).and_then(|p| p.parent()) {
+    if let Some(manifest_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+    {
         candidates.push(manifest_root.to_path_buf());
     }
     for c in candidates {
@@ -94,56 +87,6 @@ fn resolve_v3_root(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
         }
     }
     Err("could not locate TwinDesk UI assets (linux/app.html); pass --v3-root <dir>".into())
-}
-
-struct ManagedBridge {
-    child: Child,
-    url: String,
-}
-
-impl ManagedBridge {
-    fn spawn(root: Option<&Path>, v3_root: &Path) -> Result<Self, String> {
-        let bin = resolve_bridge_bin();
-        let mut cmd = Command::new(&bin);
-        if let Some(r) = root {
-            cmd.arg("--root").arg(r);
-        }
-        cmd.arg("--v3-root")
-            .arg(v3_root)
-            .arg("--bind")
-            .arg("127.0.0.1:47885")
-            .arg("--fallback-ephemeral")
-            .arg("--print-url")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or("twindesk-bridge stdout unavailable")?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("reading bridge READY line failed: {e}"))?;
-        let url = line
-            .trim()
-            .strip_prefix("READY ")
-            .ok_or_else(|| format!("unexpected bridge startup line: {line:?}"))?
-            .to_string();
-        Ok(Self { child, url })
-    }
-}
-
-impl Drop for ManagedBridge {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -171,6 +114,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut root: Option<PathBuf> = None;
     let mut v3_root_arg: Option<PathBuf> = None;
     let mut explicit_url: Option<String> = None;
+    let mut dev_http_bind: Option<SocketAddr> = None;
+    let mut print_url = false;
     let mut once = false;
     let mut tray_mode = false;
     while let Some(a) = args.next() {
@@ -178,6 +123,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--root" => root = args.next().map(PathBuf::from),
             "--v3-root" => v3_root_arg = args.next().map(PathBuf::from),
             "--url" => explicit_url = args.next(),
+            "--dev-http" => {
+                let bind = args
+                    .next()
+                    .unwrap_or_else(|| "127.0.0.1:47880".to_string());
+                dev_http_bind = Some(bind.parse()?);
+            }
+            "--print-url" => print_url = true,
             "--once" => once = true,
             "--tray" => tray_mode = true,
             _ => {}
@@ -201,13 +153,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        rt.block_on(tray::run_tray(title, tip, sock, once))?;
+        rt.block_on(tray::run_tray(title, tip, root, v3_root_arg, once))?;
+        return Ok(());
+    }
+
+    // Headless authenticated HTTP mode for browser/CDP testing (replaces separate twindesk-bridge binary).
+    if let Some(bind) = dev_http_bind {
+        let v3_root = resolve_v3_root(v3_root_arg)?;
+        let br = bridge::spawn_in_process(sock.clone(), v3_root.clone(), bind, true)?;
+        if once {
+            println!(
+                "twindesk-ui dev-http ok: v3_ui={}/linux/app.html backed_methods={} device={} stack={}",
+                v3_root.display(),
+                bridge::BACKED_METHODS.len(),
+                status.device_name,
+                status.stack_summary
+            );
+            return Ok(());
+        }
+        if print_url {
+            println!("READY {} {}", br.url, br.token);
+        } else {
+            println!(
+                "TwinDesk v4 authenticated UI adapter listening on {}",
+                br.url
+            );
+            println!("  v3 UI root  : {}", v3_root.display());
+            println!("  twindeskd   : {}", sock.display());
+            println!(
+                "  parity API  : {}/__td4__/parity?token={}",
+                br.base_url, br.token
+            );
+            println!(
+                "  backed RPCs : {} (anti-CSRF X-TD4-Token enforced)",
+                bridge::BACKED_METHODS.len()
+            );
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let _ = rt.block_on(tokio::signal::ctrl_c());
+        drop(br);
         return Ok(());
     }
 
     #[cfg(target_os = "linux")]
     {
-        let mut _bridge_guard: Option<ManagedBridge> = None;
+        let mut _bridge_guard: Option<bridge::InProcessBridge> = None;
         let mut icon_path: Option<PathBuf> = None;
         let url = if let Some(u) = explicit_url {
             u
@@ -217,9 +209,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if candidate_icon.is_file() {
                 icon_path = Some(candidate_icon);
             }
-            let bridge = ManagedBridge::spawn(root.as_deref(), &v3_root)?;
-            let u = bridge.url.clone();
-            _bridge_guard = Some(bridge);
+            let bind: SocketAddr = "127.0.0.1:47885".parse()?;
+            let br = bridge::spawn_in_process(sock.clone(), v3_root, bind, true)?;
+            let u = br.url.clone();
+            _bridge_guard = Some(br);
             u
         };
 
@@ -233,7 +226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (once, tray_mode, explicit_url, v3_root_arg, sock);
+        let _ = (once, tray_mode, explicit_url, v3_root_arg, sock, print_url);
         println!("TwinDesk v{} ({})", status.version, status.device_name);
     }
     Ok(())

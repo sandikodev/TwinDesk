@@ -1,15 +1,13 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
-//! Pure-Rust X11 display enumeration (`RandR`) and input injection (`XTest`) via `x11rb`.
-//! Zero `libX11.so` C crashes, zero `xrandr` CLI spawns; portable to X11 Linux, FreeBSD, and OpenBSD.
+//! Pure-Rust X11 display enumeration (`RandR`) via `x11rb` (replaces 13x `xrandr` CLI calls).
 
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
-use x11rb::protocol::xtest::ConnectionExt as XtestExt;
 use x11rb::rust_connection::RustConnection;
 
 use crate::traits::{DisplayInfo, OsError};
 
-/// Lists active X11 RandR outputs directly over the X11 wire protocol (replaces 13x `xrandr` calls).
+/// Lists active X11 RandR outputs directly over the X11 wire protocol.
 pub fn list_x11_displays() -> Result<Vec<DisplayInfo>, OsError> {
     let (conn, screen_num) = RustConnection::connect(None)
         .map_err(|e| OsError::Unavailable(format!("x11 connect: {e}")))?;
@@ -58,15 +56,4 @@ pub fn list_x11_displays() -> Result<Vec<DisplayInfo>, OsError> {
         out[0].primary = true;
     }
     Ok(out)
-}
-
-/// Injects a relative pointer motion event via pure-Rust XTest (`MotionNotify`, `detail = 1`).
-pub fn x11_inject_relative(dx: i16, dy: i16) -> Result<(), OsError> {
-    let (conn, screen_num) = RustConnection::connect(None)
-        .map_err(|e| OsError::Unavailable(format!("x11 connect: {e}")))?;
-    let root = conn.setup().roots[screen_num].root;
-    conn.xtest_fake_input(6, 1, 0, root, dx, dy, 0)
-        .map_err(|e| OsError::Platform(e.to_string()))?;
-    conn.flush().map_err(|e| OsError::Platform(e.to_string()))?;
-    Ok(())
 }

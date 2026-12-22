@@ -29,7 +29,7 @@ async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn st
 }
 
 fn usage() -> &'static str {
-    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|qr|pending|allow|deny|paired|forget <id>|notifs|media-start [fps]|media-stop|clip-read|clip-clear|adb-devices|adb-reverse <serial> [port]|wol <mac>|autostart [on|off]|dial <addr> <fp>|send-file <peer_id|phone> <path>|clip-send <peer_id|*> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|kvm-capture <on|off> [edge] [resistance_px]|notify <summary> <body>|shutdown>"
+    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|qr|pending|allow|deny|paired|forget <id>|disconnect <id|phone|*>|notifs|clip-read|clip-clear|adb-devices|adb-reverse <serial> [port]|wol <mac>|autostart [on|off]|dial <addr> <fp>|send-file <peer_id|phone> <path>|clip-send <peer_id|*> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|kvm-capture <on|off> [edge] [resistance_px]|notify <summary> <body>|shutdown>"
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -65,14 +65,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("forget") if rest.len() >= 2 => IpcRequest::ForgetPaired {
             id: rest[1].clone(),
         },
-        Some("notifs") => IpcRequest::ListNotifs,
-        Some("media-start") => IpcRequest::StartMedia {
-            target_fps: rest
-                .get(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(60),
+        Some("disconnect") if rest.len() >= 2 => IpcRequest::DisconnectPeer {
+            id: rest[1].clone(),
         },
-        Some("media-stop") => IpcRequest::StopMedia,
+        Some("notifs") => IpcRequest::ListNotifs,
         Some("clip-read") => IpcRequest::ReadClipboard,
         Some("clip-clear") => IpcRequest::ClearClipHistory,
         Some("adb-devices") => IpcRequest::ListAdbDevices,
@@ -155,18 +151,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             println!("  rx_files  : {}", s.received_files);
             println!("  rx_kvm    : {} moves, {} keys", s.rx_kvm_moves, s.rx_kvm_keys);
-            if s.media_running {
-                println!(
-                    "  media     : running (pid {})",
-                    s.media_pid.map_or_else(|| "?".into(), |p| p.to_string())
-                );
-            } else {
-                println!("  media     : stopped");
-            }
             if let Some(c) = s.last_clip_preview {
                 println!("  clipboard : {c}");
             }
             println!("  stack     : {}", s.stack_summary);
+        }
+        IpcResponse::Snapshot(snap) => {
+            println!(
+                "snapshot: {} ({} peers, {} paired)",
+                snap.status.device_name,
+                snap.status.peer_count,
+                snap.paired.len()
+            );
         }
         IpcResponse::Peers(list) => {
             if list.is_empty() {
@@ -258,20 +254,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         IpcResponse::HubEvents(list) => {
             println!("hub events: {}", list.len());
-        }
-        IpcResponse::MediaState {
-            running,
-            pid,
-            hw_accel,
-        } => {
-            if running {
-                println!(
-                    "media: running pid={} hw_accel={hw_accel}",
-                    pid.map_or_else(|| "?".into(), |p| p.to_string())
-                );
-            } else {
-                println!("media: stopped");
-            }
         }
         IpcResponse::PeerConnected { device_id, name } => {
             println!("connected: {name} ({device_id})");

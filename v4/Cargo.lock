@@ -1102,17 +1102,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "twindesk-bridge"
-version = "4.0.0-alpha.1"
-dependencies = [
- "serde",
- "serde_json",
- "tokio",
- "twindesk-core",
- "twindesk-os",
-]
-
-[[package]]
 name = "twindesk-cli"
 version = "4.0.0-alpha.1"
 dependencies = [
@@ -1133,25 +1122,6 @@ dependencies = [
  "tracing",
  "twindesk-proto",
  "zeroize",
-]
-
-[[package]]
-name = "twindesk-media"
-version = "4.0.0-alpha.1"
-dependencies = [
- "libc",
- "serde",
- "thiserror",
- "twindesk-proto",
-]
-
-[[package]]
-name = "twindesk-media-worker"
-version = "4.0.0-alpha.1"
-dependencies = [
- "postcard",
- "twindesk-media",
- "twindesk-os",
 ]
 
 [[package]]
@@ -1216,9 +1186,13 @@ name = "twindesk-ui"
 version = "4.0.0-alpha.1"
 dependencies = [
  "libc",
+ "ring",
+ "serde",
+ "serde_json",
  "tokio",
  "twindesk-core",
  "twindesk-os",
+ "twindesk-proto",
  "zbus",
 ]
 
@@ -1233,7 +1207,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "twindesk-core",
- "twindesk-media",
  "twindesk-net",
  "twindesk-os",
  "twindesk-proto",

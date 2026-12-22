@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Scans TwinDesk v3 linux/preload-app.js IPC channels vs v4 twindesk-bridge BACKED_METHODS.
+# Scans TwinDesk v3 linux/preload-app.js IPC channels vs v4 twindesk-ui in-process bridge BACKED_METHODS.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 V4_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PRELOAD="$V4_DIR/../linux/preload-app.js"
-BRIDGE="$V4_DIR/bins/twindesk-bridge/src/main.rs"
+BRIDGE="$V4_DIR/bins/twindesk-ui/src/bridge.rs"
 
 if [ ! -f "$PRELOAD" ]; then
   echo "Missing v3 preload file: $PRELOAD" >&2

@@ -4,12 +4,11 @@
 mod kvm_capture;
 mod v1_server;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,20 +16,18 @@ use std::time::{Duration, Instant};
 use ring::rand::{SecureRandom, SystemRandom};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket, UnixListener, UnixStream};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
 use twindesk_core::ipc::{
-    AdbDeviceInfo, DaemonStatus, DiscoveredPeer, DisplayRect, EvdevInfo, HubEvent, IpcRequest,
-    IpcResponse, MAX_IPC_FRAME, NotifItem, PairedPeerInfo, PendingPairInfo, PhoneInfo,
-    decode_frame, encode_frame,
+    AdbDeviceInfo, DaemonPushEvent, DaemonSnapshot, DaemonStatus, DiscoveredPeer, DisplayRect,
+    EvdevInfo, HubEvent, IpcRequest, IpcResponse, MAX_IPC_FRAME, NotifItem, PairedPeerInfo,
+    PendingPairInfo, PhoneInfo, decode_frame, encode_frame,
 };
 use twindesk_core::paired::{PairedStore, QrTicket, now_unix_ms};
 use twindesk_core::peer_manager::{ConnectedPeer, PeerManager};
 use twindesk_core::xdg::AppPaths;
-use twindesk_media::{MediaCommand, MediaEvent, VideoCodec};
 use twindesk_net::discovery::{Beacon, decode_beacon, send_beacon};
 use twindesk_net::identity::NodeIdentity;
 use twindesk_net::quic::{
@@ -43,160 +40,13 @@ use twindesk_proto::ring::AtomicMoveCoalescer;
 use twindesk_proto::sas::hex_encode;
 use twindesk_proto::v2::{Capabilities, ControlMsg, Datagram, OsKind, PoolStamp};
 
+const MAX_HUB_EVENTS: usize = 512;
+const MAX_HUB_BYTES: usize = 32 * 1024 * 1024;
+const MAX_POLL_HUB_BYTES: usize = 2 * 1024 * 1024;
+
 struct ActivePeerLink {
     conn: Connection,
     control_tx: Arc<Mutex<SendStream>>,
-}
-
-struct MediaSupervisor {
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    stdout: Option<ChildStdout>,
-    hw_accel: bool,
-}
-
-impl MediaSupervisor {
-    fn new() -> Self {
-        Self {
-            child: None,
-            stdin: None,
-            stdout: None,
-            hw_accel: false,
-        }
-    }
-
-    fn resolve_media_bin() -> PathBuf {
-        if let Ok(exe) = env::current_exe() {
-            let sibling = exe.with_file_name("twindesk-media");
-            if sibling.is_file() {
-                return sibling;
-            }
-        }
-        let libexec = PathBuf::from("/usr/libexec/twindesk/twindesk-media");
-        if libexec.is_file() {
-            return libexec;
-        }
-        PathBuf::from("twindesk-media")
-    }
-
-    /// Reaps an exited/crashed media worker so `twindeskd` stays healthy and reports true liveness.
-    fn refresh_liveness(&mut self) -> (bool, Option<u32>) {
-        if let Some(child) = self.child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    warn!(?status, "twindesk-media worker exited; twindeskd unaffected");
-                    self.child = None;
-                    self.stdin = None;
-                    self.stdout = None;
-                    self.hw_accel = false;
-                    (false, None)
-                }
-                Ok(None) => (true, child.id()),
-                Err(e) => {
-                    warn!(error = %e, "failed checking twindesk-media liveness");
-                    self.child = None;
-                    self.stdin = None;
-                    self.stdout = None;
-                    self.hw_accel = false;
-                    (false, None)
-                }
-            }
-        } else {
-            (false, None)
-        }
-    }
-
-    async fn read_event(stdout: &mut ChildStdout) -> Result<MediaEvent, String> {
-        let mut len_buf = [0u8; 4];
-        tokio::time::timeout(Duration::from_secs(3), stdout.read_exact(&mut len_buf))
-            .await
-            .map_err(|_| "media worker timed out".to_string())?
-            .map_err(|e| format!("media stdout read failed: {e}"))?;
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len > 256 * 1024 {
-            return Err("media event frame exceeds limit".into());
-        }
-        let mut body = vec![0u8; len];
-        tokio::time::timeout(Duration::from_secs(3), stdout.read_exact(&mut body))
-            .await
-            .map_err(|_| "media worker body timed out".to_string())?
-            .map_err(|e| format!("media stdout body failed: {e}"))?;
-        postcard::from_bytes(&body).map_err(|e| format!("media decode failed: {e}"))
-    }
-
-    async fn write_command(stdin: &mut ChildStdin, cmd: &MediaCommand) -> Result<(), String> {
-        let body = postcard::to_allocvec(cmd).map_err(|e| format!("media encode failed: {e}"))?;
-        stdin
-            .write_all(&(body.len() as u32).to_be_bytes())
-            .await
-            .map_err(|e| format!("media stdin write failed: {e}"))?;
-        stdin
-            .write_all(&body)
-            .await
-            .map_err(|e| format!("media stdin body failed: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("media stdin flush failed: {e}"))
-    }
-
-    async fn start(&mut self, target_fps: u32) -> Result<(u32, bool), String> {
-        let (running, _) = self.refresh_liveness();
-        if !running {
-            let bin = Self::resolve_media_bin();
-            let mut child = Command::new(&bin)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::inherit())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|e| format!("failed to spawn {}: {e}", bin.display()))?;
-            let stdin = child.stdin.take().ok_or("missing media stdin")?;
-            let mut stdout = child.stdout.take().ok_or("missing media stdout")?;
-
-            let ready = Self::read_event(&mut stdout).await?;
-            match ready {
-                MediaEvent::Ready { hw_accel } => self.hw_accel = hw_accel,
-                MediaEvent::Fault(msg) => {
-                    let _ = child.kill().await;
-                    return Err(format!("media worker fault on startup: {msg}"));
-                }
-                _ => {}
-            }
-            self.child = Some(child);
-            self.stdin = Some(stdin);
-            self.stdout = Some(stdout);
-        }
-
-        let cmd = MediaCommand::StartScreenCapture {
-            target_fps,
-            codec: VideoCodec::H264,
-            restore_token: None,
-        };
-        if let (Some(stdin), Some(stdout)) = (self.stdin.as_mut(), self.stdout.as_mut()) {
-            Self::write_command(stdin, &cmd).await?;
-            match Self::read_event(stdout).await? {
-                MediaEvent::Ready { hw_accel } => self.hw_accel = hw_accel,
-                MediaEvent::Fault(msg) => return Err(msg),
-                MediaEvent::FrameEncoded { .. } => {}
-            }
-        }
-        let pid = self.child.as_ref().and_then(Child::id).unwrap_or(0);
-        Ok((pid, self.hw_accel))
-    }
-
-    async fn stop(&mut self) {
-        if let Some(stdin) = self.stdin.as_mut() {
-            let _ = Self::write_command(stdin, &MediaCommand::StopScreenCapture).await;
-        }
-        self.stdin = None;
-        self.stdout = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-        self.hw_accel = false;
-    }
 }
 
 pub(crate) struct DaemonState {
@@ -218,16 +68,22 @@ pub(crate) struct DaemonState {
     pub pair_decision_tx: Mutex<Option<oneshot::Sender<bool>>>,
     pub phone: RwLock<Option<PhoneInfo>>,
     pub phone_session_gen: AtomicU64,
+    pub phone_cancel: Mutex<Option<oneshot::Sender<()>>>,
     pub hub_state_json: RwLock<Option<String>>,
-    pub hub_events: RwLock<Vec<HubEvent>>,
+    pub call_state_json: RwLock<Option<String>>,
+    pub phone_apps_json: RwLock<Option<String>>,
+    pub ui_prefs_json: RwLock<String>,
+    pub hub_events: RwLock<VecDeque<HubEvent>>,
+    pub hub_events_bytes: AtomicU64,
     pub hub_event_seq: AtomicU64,
+    pub push_tx: broadcast::Sender<DaemonPushEvent>,
     pub phone_json_tx: broadcast::Sender<String>,
     pub phone_file_tx: mpsc::Sender<v1_server::PhoneFileSendReq>,
     pub phone_file_rx: Mutex<mpsc::Receiver<v1_server::PhoneFileSendReq>>,
     pub notifs: RwLock<Vec<NotifItem>>,
     pub clipboard: RwLock<ClipboardEngine>,
     pub clip_broadcast: broadcast::Sender<String>,
-    media: Mutex<MediaSupervisor>,
+    pub clip_png_broadcast: broadcast::Sender<Vec<u8>>,
     #[cfg(target_os = "linux")]
     uinput: Option<std::sync::Mutex<twindesk_os::linux_uinput::UinputBackend>>,
     next_transfer_id: AtomicU64,
@@ -243,6 +99,182 @@ pub(crate) struct DaemonState {
     kvm_capture_started: AtomicBool,
     kvm_capture_stop: Arc<AtomicBool>,
     kvm_ev_tx: mpsc::UnboundedSender<kvm_capture::KvmForwardedEvent>,
+}
+
+impl DaemonState {
+    pub fn notify_state_changed(&self) {
+        let _ = self.push_tx.send(DaemonPushEvent::StateChanged);
+    }
+
+    pub async fn push_hub_event(&self, json: String) {
+        let seq = self.hub_event_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let bytes = json.len() as u64;
+        let ev = HubEvent { seq, json };
+        {
+            let mut ring = self.hub_events.write().await;
+            ring.push_back(ev.clone());
+            let mut total = self.hub_events_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            while ring.len() > MAX_HUB_EVENTS || total > MAX_HUB_BYTES as u64 {
+                if let Some(old) = ring.pop_front() {
+                    let old_len = old.json.len() as u64;
+                    total = total.saturating_sub(old_len);
+                    self.hub_events_bytes.store(total, Ordering::Relaxed);
+                } else {
+                    break;
+                }
+            }
+        }
+        let _ = self.push_tx.send(DaemonPushEvent::HubEvent(ev));
+    }
+
+    async fn build_status(&self) -> DaemonStatus {
+        let pm = self.peers.read().await;
+        let (clip, clip_history) = {
+            let c = self.clipboard.read().await;
+            (
+                c.current_text().map(|s| s.chars().take(64).collect()),
+                c.history().to_vec(),
+            )
+        };
+        let phone = self.phone.read().await.clone();
+        let hub_state_json = self.hub_state_json.read().await.clone();
+        let call_state_json = self.call_state_json.read().await.clone();
+        let phone_apps_json = self.phone_apps_json.read().await.clone();
+        let lan_addrs = twindesk_os::lan_ipv4_strings();
+        let discovery_ok = self.discovery_ok.load(Ordering::Relaxed);
+        let discovery_error = self.discovery_error.read().await.clone();
+        DaemonStatus {
+            version: env!("CARGO_PKG_VERSION").into(),
+            device_id: self.config.device_id.clone(),
+            device_name: self.config.device_name.clone(),
+            fingerprint: self.identity.fingerprint.clone(),
+            listen_addr: self.listen_addr.to_string(),
+            v1_wss_addr: self.v1_wss_addr.to_string(),
+            lan_addrs,
+            discovery_ok,
+            discovery_error,
+            mode: pm.mode(),
+            kvm_phase: pm.kvm_phase().clone(),
+            kvm_capture_enabled: self.kvm_capture_enabled.load(Ordering::Relaxed),
+            peer_count: pm.peers().len()
+                + usize::from(phone.as_ref().is_some_and(|p| p.connected)),
+            phone,
+            hub_state_json,
+            call_state_json,
+            phone_apps_json,
+            last_clip_preview: clip,
+            clip_history,
+            received_files: self.received_files.load(Ordering::Relaxed),
+            rx_kvm_moves: self.rx_kvm_moves.load(Ordering::Relaxed),
+            rx_kvm_keys: self.rx_kvm_keys.load(Ordering::Relaxed),
+            stack_summary: self.stack_summary.clone(),
+        }
+    }
+
+    async fn list_discovered_now(&self) -> Vec<DiscoveredPeer> {
+        let now = Instant::now();
+        let mut map = self.discovered.write().await;
+        map.retain(|_, (_, _, seen)| now.duration_since(*seen).as_secs() <= 30);
+        let mut list: Vec<DiscoveredPeer> = map
+            .values()
+            .map(|(b, ip, seen)| DiscoveredPeer {
+                device_id: b.id.clone(),
+                name: b.name.clone(),
+                addr: SocketAddr::new(*ip, b.port).to_string(),
+                fp: b.fp.clone(),
+                os: b.os.clone(),
+                quic_v2: b.quic_v2,
+                age_secs: now.duration_since(*seen).as_secs(),
+            })
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    async fn list_displays_now() -> Vec<DisplayRect> {
+        #[cfg(target_os = "linux")]
+        {
+            match tokio::task::spawn_blocking(|| {
+                twindesk_os::linux_wayland::list_wayland_displays()
+                    .or_else(|_| twindesk_os::linux_x11::list_x11_displays())
+            })
+            .await
+            {
+                Ok(Ok(list)) => list
+                    .into_iter()
+                    .map(|d| DisplayRect {
+                        name: d.name,
+                        x: d.x,
+                        y: d.y,
+                        width: d.width,
+                        height: d.height,
+                        primary: d.primary,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+
+    async fn build_snapshot(&self) -> DaemonSnapshot {
+        let status = self.build_status().await;
+        let peers = self.peers.read().await.peers();
+        let discovered = self.list_discovered_now().await;
+        let displays = Self::list_displays_now().await;
+        let paired = self
+            .paired
+            .read()
+            .await
+            .list()
+            .into_iter()
+            .map(|d| PairedPeerInfo {
+                id: d.id,
+                name: d.name,
+                os: d.os,
+                last_addr: d.last_addr,
+                last_seen_ms: d.last_seen_ms,
+            })
+            .collect();
+        let pending_pair = self.pending_pair.read().await.clone();
+        let notifs = self.notifs.read().await.clone();
+        let ui_prefs_json = self.ui_prefs_json.read().await.clone();
+        #[cfg(target_os = "linux")]
+        let autostart = twindesk_os::linux::is_autostart_enabled();
+        #[cfg(not(target_os = "linux"))]
+        let autostart = false;
+        let hub_tail_seq = self.hub_event_seq.load(Ordering::Relaxed);
+        DaemonSnapshot {
+            status,
+            peers,
+            discovered,
+            displays,
+            paired,
+            pending_pair,
+            notifs,
+            ui_prefs_json,
+            autostart,
+            hub_tail_seq,
+        }
+    }
+}
+
+fn save_ui_prefs_atomic(path: &Path, json: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create ui prefs dir: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, json.as_bytes()).map_err(|e| format!("write ui prefs: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path).map_err(|e| format!("rename ui prefs: {e}"))?;
+    Ok(())
 }
 
 fn percent_encode(input: &str) -> String {
@@ -370,7 +402,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stack_summary = twindesk_os::detect_stack_summary().await;
     let peers = PeerManager::new(config.mode, config.edges.clone());
     let paired = PairedStore::load(paths.paired_file());
+    let ui_prefs_json = fs::read_to_string(paths.ui_prefs_file())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "{}".to_string());
+    let (push_tx, _) = broadcast::channel(1024);
     let (clip_broadcast, _) = broadcast::channel(32);
+    let (clip_png_broadcast, _) = broadcast::channel(8);
     let (phone_json_tx, _) = broadcast::channel(64);
     let (phone_file_tx, phone_file_rx) = mpsc::channel(8);
     let (kvm_ev_tx, mut kvm_ev_rx) = mpsc::unbounded_channel();
@@ -386,13 +424,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let uinput = if cli.inject_input {
         match twindesk_os::linux_uinput::UinputBackend::open_direct() {
             Ok(b) => {
-                info!("live kernel /dev/uinput injection enabled");
+                info!("live kernel /dev/uinput injection enabled (direct)");
                 Some(std::sync::Mutex::new(b))
             }
-            Err(e) => {
-                warn!(error = %e, "could not open /dev/uinput; running without live injection");
-                None
-            }
+            Err(direct_err) => match twindesk_os::linux_dbus::open_uinput_via_sysd().await {
+                Ok(fd) => match twindesk_os::linux_uinput::UinputBackend::from_owned_fd(fd) {
+                    Ok(b) => {
+                        info!("live kernel /dev/uinput injection enabled via twindesk-sysd Polkit FD");
+                        Some(std::sync::Mutex::new(b))
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "twindesk-sysd FD uinput setup failed");
+                        None
+                    }
+                },
+                Err(sysd_err) => {
+                    warn!(direct = %direct_err, sysd = %sysd_err, "could not open /dev/uinput; running without live injection");
+                    None
+                }
+            },
         }
     } else {
         None
@@ -419,16 +469,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pair_decision_tx: Mutex::new(None),
         phone: RwLock::new(None),
         phone_session_gen: AtomicU64::new(0),
+        phone_cancel: Mutex::new(None),
         hub_state_json: RwLock::new(None),
-        hub_events: RwLock::new(Vec::new()),
+        call_state_json: RwLock::new(None),
+        phone_apps_json: RwLock::new(None),
+        ui_prefs_json: RwLock::new(ui_prefs_json),
+        hub_events: RwLock::new(VecDeque::new()),
+        hub_events_bytes: AtomicU64::new(0),
         hub_event_seq: AtomicU64::new(0),
+        push_tx,
         phone_json_tx,
         phone_file_tx,
         phone_file_rx: Mutex::new(phone_file_rx),
         notifs: RwLock::new(Vec::new()),
         clipboard: RwLock::new(ClipboardEngine::new()),
         clip_broadcast,
-        media: Mutex::new(MediaSupervisor::new()),
+        clip_png_broadcast,
         #[cfg(target_os = "linux")]
         uinput,
         next_transfer_id: AtomicU64::new(1),
@@ -523,8 +579,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Ok((stream, _)) => {
                             let st = Arc::clone(&ipc_state);
                             let tx = ipc_shutdown_tx.clone();
+                            let sub_stop = ipc_shutdown_rx.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = handle_ipc_client(stream, st, tx).await {
+                                if let Err(e) = handle_ipc_client(stream, st, tx, sub_stop).await {
                                     warn!(error = %e, "ipc client error");
                                 }
                             });
@@ -585,11 +642,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             // Unicast reply required by iOS & Android subnet probes.
                             let _ = send_beacon(&sock, &beacon, from).await;
                         } else {
-                            disc_state
-                                .discovered
-                                .write()
-                                .await
-                                .insert(peer_beacon.id.clone(), (peer_beacon, from.ip(), Instant::now()));
+                            let is_new = {
+                                let mut map = disc_state.discovered.write().await;
+                                let existed = map.contains_key(&peer_beacon.id);
+                                map.insert(peer_beacon.id.clone(), (peer_beacon, from.ip(), Instant::now()));
+                                !existed
+                            };
+                            if is_new {
+                                disc_state.notify_state_changed();
+                            }
                         }
                     }
                 }
@@ -622,7 +683,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ).await
                             && clip_state.clipboard.write().await.accept_text(text.clone())
                         {
+                            clip_state.notify_state_changed();
                             let _ = clip_state.clip_broadcast.send(text);
+                        } else if let Ok(Ok(Some(png))) = tokio::task::spawn_blocking(
+                            twindesk_os::linux_wayland::read_wayland_clipboard_png,
+                        ).await
+                            && clip_state.clipboard.write().await.accept_png(png.clone())
+                        {
+                            clip_state.notify_state_changed();
+                            let _ = clip_state.clip_png_broadcast.send(png);
                         }
                     }
                 }
@@ -646,10 +715,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match ev {
                         kvm_capture::KvmForwardedEvent::EnterRemote => {
                             if let Some((pid, _, _)) = link {
+                                let edge = kvm_state
+                                    .kvm_capture_cfg
+                                    .lock()
+                                    .map(|c| c.edge)
+                                    .unwrap_or(twindesk_proto::v2::EdgeSide::Right);
+                                kvm_state.peers.write().await.enter_driving(&pid, edge);
+                                kvm_state.notify_state_changed();
                                 info!(peer = %pid, "KVM entered remote peer");
                             }
                         }
                         kvm_capture::KvmForwardedEvent::ReturnHome => {
+                            kvm_state.peers.write().await.return_home();
+                            kvm_state.notify_state_changed();
                             info!("KVM returned home (local input ungrabbed)");
                         }
                         kvm_capture::KvmForwardedEvent::Move { dx, dy } => {
@@ -712,7 +790,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     state.kvm_capture_stop.store(true, Ordering::SeqCst);
-    state.media.lock().await.stop().await;
+    if let Some(tx) = state.phone_cancel.lock().await.take() {
+        let _ = tx.send(());
+    }
     endpoint.close(0u32.into(), b"shutdown");
     let _ = kvm_task.await;
     let _ = v1_task.await;
@@ -795,6 +875,7 @@ fn spawn_peer_loops(
         };
         st_ctrl.has_quic_peer.store(remaining, Ordering::Relaxed);
         st_ctrl.peers.write().await.disconnect(&pid_ctrl);
+        st_ctrl.notify_state_changed();
     });
 
     // Unreliable QUIC v2 datagram receive loop (zero-HoL mouse moves, gamepad, audio).
@@ -832,6 +913,7 @@ fn spawn_peer_loops(
                 match recv_file_stream(uni, &dir).await {
                     Ok(rcpt) => {
                         st.received_files.fetch_add(1, Ordering::Relaxed);
+                        st.notify_state_changed();
                         info!(peer = %pid, path = %rcpt.path.display(), bytes = rcpt.bytes, "received verified QUIC file");
                     }
                     Err(e) => warn!(peer = %pid, error = %e, "file stream receive failed"),
@@ -888,6 +970,7 @@ async fn handle_inbound_quic_peer(
         },
     );
     state.has_quic_peer.store(true, Ordering::Relaxed);
+    state.notify_state_changed();
     info!(peer = %device_id, name = %name, "accepted QUIC v2 peer");
     spawn_peer_loops(device_id, conn, rx, state);
     Ok(())
@@ -954,6 +1037,7 @@ async fn dial_outbound_peer(
         },
     );
     state.has_quic_peer.store(true, Ordering::Relaxed);
+    state.notify_state_changed();
     spawn_peer_loops(device_id.clone(), conn, rx, Arc::clone(state));
     Ok((device_id, name))
 }
@@ -962,6 +1046,7 @@ async fn handle_ipc_client(
     mut stream: UnixStream,
     state: Arc<DaemonState>,
     shutdown_tx: watch::Sender<bool>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(target_os = "linux")]
     {
@@ -982,95 +1067,38 @@ async fn handle_ipc_client(
     stream.read_exact(&mut body).await?;
     let req: IpcRequest = decode_frame(&body)?;
 
-    let resp = match req {
-        IpcRequest::Ping => IpcResponse::Pong,
-        IpcRequest::GetStatus => {
-            let pm = state.peers.read().await;
-            let (clip, clip_history) = {
-                let c = state.clipboard.read().await;
-                (
-                    c.current_text().map(|s| s.chars().take(64).collect()),
-                    c.history().to_vec(),
-                )
-            };
-            let (media_running, media_pid) = state.media.lock().await.refresh_liveness();
-            let phone = state.phone.read().await.clone();
-            let hub_state_json = state.hub_state_json.read().await.clone();
-            let lan_addrs = twindesk_os::lan_ipv4_strings();
-            let discovery_ok = state.discovery_ok.load(Ordering::Relaxed);
-            let discovery_error = state.discovery_error.read().await.clone();
-            IpcResponse::Status(DaemonStatus {
-                version: env!("CARGO_PKG_VERSION").into(),
-                device_id: state.config.device_id.clone(),
-                device_name: state.config.device_name.clone(),
-                fingerprint: state.identity.fingerprint.clone(),
-                listen_addr: state.listen_addr.to_string(),
-                v1_wss_addr: state.v1_wss_addr.to_string(),
-                lan_addrs,
-                discovery_ok,
-                discovery_error,
-                mode: pm.mode(),
-                kvm_phase: pm.kvm_phase().clone(),
-                kvm_capture_enabled: state.kvm_capture_enabled.load(Ordering::Relaxed),
-                peer_count: pm.peers().len() + usize::from(phone.as_ref().is_some_and(|p| p.connected)),
-                phone,
-                hub_state_json,
-                last_clip_preview: clip,
-                clip_history,
-                received_files: state.received_files.load(Ordering::Relaxed),
-                rx_kvm_moves: state.rx_kvm_moves.load(Ordering::Relaxed),
-                rx_kvm_keys: state.rx_kvm_keys.load(Ordering::Relaxed),
-                media_running,
-                media_pid,
-                stack_summary: state.stack_summary.clone(),
-            })
-        }
-        IpcRequest::ListPeers => IpcResponse::Peers(state.peers.read().await.peers()),
-        IpcRequest::ListDiscovered => {
-            let now = Instant::now();
-            let mut map = state.discovered.write().await;
-            map.retain(|_, (_, _, seen)| now.duration_since(*seen).as_secs() <= 30);
-            let mut list: Vec<DiscoveredPeer> = map
-                .values()
-                .map(|(b, ip, seen)| DiscoveredPeer {
-                    device_id: b.id.clone(),
-                    name: b.name.clone(),
-                    addr: SocketAddr::new(*ip, b.port).to_string(),
-                    fp: b.fp.clone(),
-                    os: b.os.clone(),
-                    quic_v2: b.quic_v2,
-                    age_secs: now.duration_since(*seen).as_secs(),
-                })
-                .collect();
-            list.sort_by(|a, b| a.name.cmp(&b.name));
-            IpcResponse::Discovered(list)
-        }
-        IpcRequest::ListDisplays => {
-            #[cfg(target_os = "linux")]
-            match tokio::task::spawn_blocking(|| {
-                twindesk_os::linux_wayland::list_wayland_displays()
-                    .or_else(|_| twindesk_os::linux_x11::list_x11_displays())
-            })
-            .await
-            {
-                Ok(Ok(list)) => IpcResponse::Displays(
-                    list.into_iter()
-                        .map(|d| DisplayRect {
-                            name: d.name,
-                            x: d.x,
-                            y: d.y,
-                            width: d.width,
-                            height: d.height,
-                            primary: d.primary,
-                        })
-                        .collect(),
-                ),
-                Ok(Err(e)) => IpcResponse::Error(e.to_string()),
-                Err(e) => IpcResponse::Error(e.to_string()),
+    if matches!(req, IpcRequest::Subscribe) {
+        let mut rx = state.push_tx.subscribe();
+        let ack = encode_frame(&IpcResponse::Ok)?;
+        stream.write_all(&ack).await?;
+        stream.flush().await?;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                msg = rx.recv() => {
+                    let ev = match msg {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(_)) => DaemonPushEvent::StateChanged,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    };
+                    let frame = encode_frame(&ev)?;
+                    if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+                        break;
+                    }
+                }
             }
-            #[cfg(not(target_os = "linux"))]
-            IpcResponse::Displays(Vec::new())
         }
+        return Ok(());
+    }
+
+    let resp = match req {
+        IpcRequest::Subscribe => unreachable!(),
+        IpcRequest::Ping => IpcResponse::Pong,
+        IpcRequest::GetStatus => IpcResponse::Status(state.build_status().await),
+        IpcRequest::GetSnapshot => IpcResponse::Snapshot(state.build_snapshot().await),
+        IpcRequest::ListPeers => IpcResponse::Peers(state.peers.read().await.peers()),
+        IpcRequest::ListDiscovered => IpcResponse::Discovered(state.list_discovered_now().await),
+        IpcRequest::ListDisplays => IpcResponse::Displays(DaemonState::list_displays_now().await),
         IpcRequest::ListEvdev => {
             #[cfg(target_os = "linux")]
             match tokio::task::spawn_blocking(twindesk_os::linux_evdev::probe_evdev_devices).await {
@@ -1160,10 +1188,63 @@ async fn handle_ipc_client(
         }
         IpcRequest::ForgetPaired { id } => {
             if state.paired.write().await.forget(&id) {
+                state.notify_state_changed();
                 IpcResponse::Ok
             } else {
                 IpcResponse::Error(format!("paired device {id} not found"))
             }
+        }
+        IpcRequest::DisconnectPeer { id } => {
+            let mut any = false;
+            let phone_matches = state
+                .phone
+                .read()
+                .await
+                .as_ref()
+                .is_some_and(|p| p.connected && (id == "*" || id == "phone" || p.id == id));
+            if phone_matches {
+                if let Some(cancel) = state.phone_cancel.lock().await.take() {
+                    let _ = cancel.send(());
+                }
+                if let Some(ref mut p) = *state.phone.write().await {
+                    p.connected = false;
+                }
+                *state.hub_state_json.write().await = None;
+                *state.call_state_json.write().await = None;
+                *state.phone_apps_json.write().await = None;
+                any = true;
+            }
+            if id == "*" {
+                let mut links = state.links.write().await;
+                let ids: Vec<String> = links.keys().cloned().collect();
+                for (_, link) in links.drain() {
+                    link.conn.close(0u32.into(), b"disconnect");
+                    any = true;
+                }
+                drop(links);
+                state.has_quic_peer.store(false, Ordering::Relaxed);
+                let mut pm = state.peers.write().await;
+                for pid in ids {
+                    pm.disconnect(&pid);
+                }
+            } else {
+                let removed = {
+                    let mut links = state.links.write().await;
+                    let r = links.remove(&id);
+                    let remaining = !links.is_empty();
+                    r.map(|l| (l, remaining))
+                };
+                if let Some((link, remaining)) = removed {
+                    link.conn.close(0u32.into(), b"disconnect");
+                    state.has_quic_peer.store(remaining, Ordering::Relaxed);
+                    state.peers.write().await.disconnect(&id);
+                    any = true;
+                }
+            }
+            if any {
+                state.notify_state_changed();
+            }
+            IpcResponse::Ok
         }
         IpcRequest::InvitePeer { device_id } => {
             let target_ip = state
@@ -1201,33 +1282,32 @@ async fn handle_ipc_client(
             IpcResponse::Ok
         }
         IpcRequest::PollHubEvents { after_seq } => {
-            let list = state
-                .hub_events
-                .read()
-                .await
-                .iter()
-                .filter(|ev| ev.seq > after_seq)
-                .cloned()
-                .collect();
+            let mut list = Vec::new();
+            let mut budget = 0usize;
+            for ev in state.hub_events.read().await.iter() {
+                if ev.seq > after_seq {
+                    if !list.is_empty() && budget + ev.json.len() > MAX_POLL_HUB_BYTES {
+                        break;
+                    }
+                    budget += ev.json.len();
+                    list.push(ev.clone());
+                }
+            }
             IpcResponse::HubEvents(list)
         }
         IpcRequest::ListNotifs => IpcResponse::Notifs(state.notifs.read().await.clone()),
-        IpcRequest::StartMedia { target_fps } => {
-            match state.media.lock().await.start(target_fps).await {
-                Ok((pid, hw_accel)) => IpcResponse::MediaState {
-                    running: true,
-                    pid: Some(pid),
-                    hw_accel,
-                },
-                Err(e) => IpcResponse::Error(e),
-            }
-        }
-        IpcRequest::StopMedia => {
-            state.media.lock().await.stop().await;
-            IpcResponse::MediaState {
-                running: false,
-                pid: None,
-                hw_accel: false,
+        IpcRequest::SetUiPrefs { json } => {
+            if json.len() > 256 * 1024 {
+                IpcResponse::Error("ui prefs payload too large".into())
+            } else {
+                *state.ui_prefs_json.write().await = json.clone();
+                let path = state.paths.ui_prefs_file();
+                let res = save_ui_prefs_atomic(&path, &json);
+                state.notify_state_changed();
+                match res {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(e) => IpcResponse::Error(e),
+                }
             }
         }
         IpcRequest::SelectPeer { device_id } => {
@@ -1290,6 +1370,7 @@ async fn handle_ipc_client(
         }
         IpcRequest::SendClipboard { peer_id, text } => {
             state.clipboard.write().await.accept_text(text.clone());
+            state.notify_state_changed();
             let _ = state.clip_broadcast.send(text.clone());
             if peer_id == "*" || peer_id == "phone" {
                 IpcResponse::Ok
@@ -1386,6 +1467,7 @@ async fn handle_ipc_client(
                     state.kvm_ev_tx.clone(),
                 );
             }
+            state.notify_state_changed();
             IpcResponse::Ok
         }
         IpcRequest::ReadClipboard => {
@@ -1404,6 +1486,7 @@ async fn handle_ipc_client(
         }
         IpcRequest::ClearClipHistory => {
             state.clipboard.write().await.clear_history();
+            state.notify_state_changed();
             IpcResponse::Ok
         }
         IpcRequest::ListAdbDevices => {
@@ -1461,7 +1544,10 @@ async fn handle_ipc_client(
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|_| "twindeskd".into());
                 match twindesk_os::linux::set_autostart(enabled, &exe) {
-                    Ok(on) => IpcResponse::Autostart(on),
+                    Ok(on) => {
+                        state.notify_state_changed();
+                        IpcResponse::Autostart(on)
+                    }
                     Err(e) => IpcResponse::Error(e),
                 }
             }

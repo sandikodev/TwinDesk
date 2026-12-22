@@ -73,6 +73,10 @@ impl AppPaths {
         self.config_dir.join("paired.json")
     }
 
+    pub fn ui_prefs_file(&self) -> PathBuf {
+        self.config_dir.join("ui.json")
+    }
+
     pub fn identity_dir(&self) -> PathBuf {
         self.data_dir.join("identity")
     }

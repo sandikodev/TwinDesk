@@ -5,20 +5,17 @@ members = [
   "crates/twindesk-net",
   "crates/twindesk-core",
   "crates/twindesk-os",
-  "crates/twindesk-media",
   "bins/twindeskd",
   "bins/twindesk-cli",
   "bins/twindesk-sysd",
-  "bins/twindesk-media",
   "bins/twindesk-ui",
-  "bins/twindesk-bridge",
 ]
 
 [workspace.package]
 version = "4.0.0-alpha.1"
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/sandikodev/twindesk-v4"
+repository = "https://github.com/sandikodev/TwinDesk"
 rust-version = "1.85"
 
 [workspace.dependencies]
@@ -46,7 +43,6 @@ twindesk-proto = { path = "crates/twindesk-proto" }
 twindesk-net = { path = "crates/twindesk-net" }
 twindesk-core = { path = "crates/twindesk-core" }
 twindesk-os = { path = "crates/twindesk-os" }
-twindesk-media = { path = "crates/twindesk-media" }
 
 [profile.release]
 opt-level = 3

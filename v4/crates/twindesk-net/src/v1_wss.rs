@@ -4,6 +4,7 @@
 
 use std::io::{Read, Write};
 use std::sync::Arc;
+use std::time::Instant;
 
 use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 pub use rustls::ServerConfig;
@@ -44,6 +45,7 @@ pub struct TlsStream {
     in_overflow: Vec<u8>,
     out_buf: Vec<u8>,
     out_pos: usize,
+    last_rx_at: Instant,
 }
 
 impl TlsStream {
@@ -55,6 +57,7 @@ impl TlsStream {
             in_overflow: Vec::new(),
             out_buf: Vec::new(),
             out_pos: 0,
+            last_rx_at: Instant::now(),
         };
         s.complete_handshake().await?;
         Ok(s)
@@ -71,9 +74,14 @@ impl TlsStream {
             in_overflow: Vec::new(),
             out_buf: Vec::new(),
             out_pos: 0,
+            last_rx_at: Instant::now(),
         };
         s.complete_handshake().await?;
         Ok(s)
+    }
+
+    pub fn last_rx_at(&self) -> Instant {
+        self.last_rx_at
     }
 
     /// Cancel-safe TLS ciphertext flush: preserves partially written bytes across `tokio::select!`.
@@ -119,6 +127,7 @@ impl TlsStream {
             if n == 0 {
                 return Ok(0);
             }
+            self.last_rx_at = Instant::now();
             buf[..n].to_vec()
         } else {
             std::mem::take(&mut self.in_overflow)
@@ -127,6 +136,12 @@ impl TlsStream {
         let total = chunk.len();
         let mut slice: &[u8] = &chunk;
         while !slice.is_empty() {
+            // Respect rustls 16 KiB received_plaintext backpressure: never call read_tls
+            // when wants_read() is false, and stop as soon as plaintext is ready to drain.
+            if !self.conn.wants_read() {
+                self.in_overflow = slice.to_vec();
+                break;
+            }
             let rd = self
                 .conn
                 .read_tls(&mut slice)
@@ -135,9 +150,18 @@ impl TlsStream {
                 self.in_overflow = slice.to_vec();
                 break;
             }
-            if let Err(e) = self.conn.process_new_packets() {
-                let _ = self.flush_tls_out().await;
-                return Err(format!("tls packet: {e}"));
+            let io_state = match self.conn.process_new_packets() {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = self.flush_tls_out().await;
+                    return Err(format!("tls packet: {e}"));
+                }
+            };
+            if io_state.plaintext_bytes_to_read() > 0 || !self.conn.wants_read() {
+                if !slice.is_empty() {
+                    self.in_overflow = slice.to_vec();
+                }
+                break;
             }
         }
         chunk.clear();
@@ -279,8 +303,12 @@ impl WsStream {
         })
     }
 
+    pub fn last_rx_at(&self) -> Instant {
+        self.tls.last_rx_at()
+    }
+
     async fn ensure_bytes(&mut self, needed: usize) -> Result<bool, String> {
-        let mut tmp = [0u8; 8192];
+        let mut tmp = [0u8; 16 * 1024];
         while self.buf.len() < needed {
             let n = self.tls.read_some(&mut tmp).await?;
             if n == 0 {
@@ -544,6 +572,45 @@ mod tests {
             .unwrap();
         let reply: Value = serde_json::from_str(&ws.recv_text().await.unwrap().unwrap()).unwrap();
         assert_eq!(reply["t"], "welcome");
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_wss_handles_large_burst_without_plaintext_buffer_full() {
+        let id = NodeIdentity::generate("TwinDesk-Burst").unwrap();
+        let scfg = tls_server_config(&id).unwrap();
+        let ccfg = tls_client_config_unpinned().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        const COUNT: usize = 85;
+        let payload_blob = "A".repeat(24 * 1024);
+
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = TlsStream::accept(tcp, scfg).await.unwrap();
+            let mut ws = WsStream::accept(tls).await.unwrap();
+            for i in 0..COUNT {
+                let raw = ws.recv_text().await.expect("burst frame ok").expect("not eof");
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(v["seq"].as_u64(), Some(i as u64));
+                assert_eq!(v["data"].as_str().map(str::len), Some(24 * 1024));
+            }
+            ws.send_json(&json!({"t": "ok", "count": COUNT}))
+                .await
+                .unwrap();
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = TlsStream::connect(tcp, ccfg).await.unwrap();
+        let mut ws = WsStream::connect(tls).await.unwrap();
+        for i in 0..COUNT {
+            ws.send_json(&json!({"t": "media.thumb", "seq": i, "data": payload_blob}))
+                .await
+                .unwrap();
+        }
+        let done: Value = serde_json::from_str(&ws.recv_text().await.unwrap().unwrap()).unwrap();
+        assert_eq!(done["count"].as_u64(), Some(COUNT as u64));
         server_task.await.unwrap();
     }
 }

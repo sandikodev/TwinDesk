@@ -1,7 +1,8 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
 //! Native Linux GTK3 + WebKitGTK 4.1 desktop window via dynamic `dlopen` (zero Electron, zero Node.js,
 //! zero Chromium, zero compile-time C-header breakage across Arch/Fedora/Debian/Ubuntu/NixOS).
-//! Renders the exact TwinDesk Lampiran 1 frontend directly over `twindeskd` `0600` IPC.
+//! Renders the TwinDesk frontend directly over `twindeskd` `0600` Unix socket IPC via the in-process
+//! token-authenticated loopback adapter.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_ulong, c_void};
 use std::path::Path;
@@ -9,10 +10,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const GTK_WINDOW_TOPLEVEL: c_int = 0;
 const WEBKIT_LOAD_FINISHED: c_int = 3;
-// WebKitHardwareAccelerationPolicy::WEBKIT_HARDWARE_ACCELERATION_POLICY_ALWAYS = 1
-// Keeps the Wayland GPU compositing layer permanently attached across page switches so
-// toggling DOM sections / backdrop-filter cards does not tear down and flash backing tiles.
-const WEBKIT_HW_ACCEL_ALWAYS: c_int = 1;
 
 #[repr(C)]
 struct GdkRgba {
@@ -72,7 +69,6 @@ struct WebkitApi {
     webkit_web_view_get_settings: WebkitWebViewGetSettingsFn,
     webkit_settings_set_enable_developer_extras: WebkitSettingsSetBoolFn,
     webkit_settings_set_enable_smooth_scrolling: WebkitSettingsSetBoolFn,
-    webkit_settings_set_hardware_acceleration_policy: Option<WebkitSettingsSetBoolFn>,
     webkit_web_view_set_background_color: WebkitWebViewSetBgColorFn,
     webkit_web_view_get_title: WebkitWebViewGetTitleFn,
 }
@@ -141,11 +137,6 @@ impl WebkitApi {
                     wk,
                     "webkit_settings_set_enable_smooth_scrolling",
                 )?,
-                webkit_settings_set_hardware_acceleration_policy: load_sym(
-                    wk,
-                    "webkit_settings_set_hardware_acceleration_policy",
-                )
-                .ok(),
                 webkit_web_view_set_background_color: load_sym(
                     wk,
                     "webkit_web_view_set_background_color",
@@ -243,9 +234,6 @@ pub fn open_native_webview(
         if !settings.is_null() {
             (api.webkit_settings_set_enable_developer_extras)(settings, 1);
             (api.webkit_settings_set_enable_smooth_scrolling)(settings, 1);
-            if let Some(set_hw) = api.webkit_settings_set_hardware_acceleration_policy {
-                set_hw(settings, WEBKIT_HW_ACCEL_ALWAYS);
-            }
         }
 
         let bg = GdkRgba {

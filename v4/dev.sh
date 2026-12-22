@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# TwinDesk v4 developer & parity runner (works identically via `just <cmd>` or `./dev.sh <cmd>`).
+# TwinDesk v4 developer, smoke, E2E, and benchmark runner.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -10,10 +10,10 @@ export RUST_LOG="${RUST_LOG:-info,twindeskd=debug}"
 cd "$SCRIPT_DIR"
 
 pick_bin_dir() {
-  if [ -x "$CARGO_TARGET_DIR/release/twindeskd" ] && [ -x "$CARGO_TARGET_DIR/release/twindesk-bridge" ]; then
+  if [ -x "$CARGO_TARGET_DIR/release/twindeskd" ] && [ -x "$CARGO_TARGET_DIR/release/twindesk-ui" ]; then
     echo "$CARGO_TARGET_DIR/release"
   else
-    cargo build --bins
+    CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo build --bins
     echo "$CARGO_TARGET_DIR/debug"
   fi
 }
@@ -42,16 +42,16 @@ case "$cmd" in
     fi
     trap 'kill "${DPID:-}" "${TPID:-}" 2>/dev/null || true' EXIT INT TERM
     if ss -tulnp 2>/dev/null | grep -qE ':(47800|47801)\b'; then
-      echo -e "\033[33m[WARN]\033[0m Port 47800/47801 sedang dipakai proses lain (kemungkinan Electron /opt/TwinDesk/twindesk)!"
-      echo -e "       Tutup TwinDesk v3 dulu agar discovery LAN & QR pairing HP langsung masuk ke Rust twindeskd."
+      echo -e "\033[33m[WARN]\033[0m Port 47800/47801 is already held by another process (likely Electron /opt/TwinDesk/twindesk)!"
+      echo -e "       Close TwinDesk v3 first so LAN discovery and smartphone QR pairing hit Rust twindeskd directly."
     fi
     "$BIN/twindeskd" --root "$ROOT" --bind 0.0.0.0:47800 &
     DPID=$!
     wait_sock "$ROOT/run/control.sock"
     "$BIN/twindesk" --root "$ROOT" status
-    "$BIN/twindesk-ui" --root "$ROOT" --tray &
+    "$BIN/twindesk-ui" --root "$ROOT" --v3-root "$V3_ROOT" --tray &
     TPID=$!
-    echo "Opening native GTK3 + WebKitGTK TwinDesk window (100% original UI, 0 Electron, 0 Browser; pass --fresh to wipe pairing)..."
+    echo "Opening native GTK3 + WebKitGTK TwinDesk window (in-process authenticated adapter, 0 Electron; pass --fresh to wipe pairing)..."
     "$BIN/twindesk-ui" --root "$ROOT" --v3-root "$V3_ROOT" || true
     [ -S "$ROOT/run/control.sock" ] && "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null 2>&1 || true
     wait "$DPID" 2>/dev/null || true
@@ -111,8 +111,7 @@ case "$cmd" in
     wait_sock "$ROOT/run/control.sock"
     "$BIN/twindesk" --root "$ROOT" status
     "$BIN/twindesk" --root "$ROOT" qr
-    echo "Open http://127.0.0.1:${PORT}/linux/app.html in Chrome (paired devices persist in $ROOT; pass --fresh to wipe)."
-    "$BIN/twindesk-bridge" --root "$ROOT" --v3-root "$V3_ROOT" --bind "127.0.0.1:${PORT}" || true
+    "$BIN/twindesk-ui" --root "$ROOT" --v3-root "$V3_ROOT" --dev-http "127.0.0.1:${PORT}" || true
     [ -S "$ROOT/run/control.sock" ] && "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null 2>&1 || true
     wait "$DPID" 2>/dev/null || true
     ;;
@@ -149,16 +148,11 @@ case "$cmd" in
     "$BIN/twindesk" --root "$RA" displays || true
     "$BIN/twindesk" --root "$RA" evdev | head -n 4
     "$BIN/twindesk" --root "$RA" discover
-
-    MOUT="$("$BIN/twindesk" --root "$RA" media-start 60)"
-    echo "$MOUT"
-    MPID="$(echo "$MOUT" | sed -n 's/.*pid=\([0-9]*\).*/\1/p')"
-    kill -9 "$MPID"
-    sleep 0.15
-    "$BIN/twindesk" --root "$RA" status | grep -E 'media|peers|stack'
-    "$BIN/twindesk-bridge" --root "$RA" --v3-root "$V3_ROOT" --once
+    "$BIN/twindesk" --root "$RA" status | grep -E 'peers|stack'
+    "$BIN/twindesk-ui" --root "$RA" --v3-root "$V3_ROOT" --dev-http 127.0.0.1:0 --once
     "$BIN/twindesk-ui" --root "$RA" --v3-root "$V3_ROOT" --once || true
     "$BIN/twindesk-ui" --root "$RA" --tray --once || true
+    "$BIN/twindesk" --root "$RA" disconnect "$ID_B"
 
     echo "Node A RSS: $(awk '/VmRSS/{print $2" "$3}' "/proc/$PA/status")"
     "$BIN/twindesk" --root "$RA" shutdown
@@ -172,16 +166,16 @@ case "$cmd" in
   release)
     rm -rf "$CARGO_TARGET_DIR/debug"
     cargo build --release --locked --bins
-    ls -lh "$CARGO_TARGET_DIR/release/"{twindeskd,twindesk,twindesk-ui,twindesk-sysd,twindesk-media,twindesk-bridge}
-    du -ch "$CARGO_TARGET_DIR/release/"{twindeskd,twindesk,twindesk-ui,twindesk-sysd,twindesk-media,twindesk-bridge} | tail -n 1
+    ls -lh "$CARGO_TARGET_DIR/release/"{twindeskd,twindesk,twindesk-ui,twindesk-sysd}
+    du -ch "$CARGO_TARGET_DIR/release/"{twindeskd,twindesk,twindesk-ui,twindesk-sysd} | tail -n 1
     ;;
 
   test)
-    cargo test --workspace --locked
+    CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo test --workspace --locked
     ;;
 
   lint)
-    cargo clippy --workspace --all-targets -- -D warnings
+    CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 cargo clippy --workspace --all-targets --locked -- -D warnings
     ;;
 
   bench)
@@ -193,32 +187,41 @@ case "$cmd" in
     [ -x "$BUN_BIN" ] || { echo "bun not found in PATH or ~/.bun/bin/bun" >&2; exit 1; }
     BIN="$(pick_bin_dir)"
     ROOT="/tmp/td4-verify-all"
-    rm -rf "$ROOT"
-    trap 'kill "${DPID:-}" "${BPID:-}" 2>/dev/null || true; rm -rf "$ROOT"' EXIT INT TERM
+    READY_FILE="/tmp/td4-verify-ready"
+    rm -rf "$ROOT" "$READY_FILE"
+    trap 'kill "${DPID:-}" "${UPID:-}" 2>/dev/null || true; rm -rf "$ROOT" "$READY_FILE"' EXIT INT TERM
     "$BIN/twindeskd" --root "$ROOT" --bind 0.0.0.0:0 --discovery-port 0 >/dev/null 2>&1 &
     DPID=$!
     wait_sock "$ROOT/run/control.sock"
     QR_URL="$("$BIN/twindesk" --root "$ROOT" qr | grep -oE 'twindesk://pair\?[^ ]+')"
     "$BUN_BIN" "$SCRIPT_DIR/scripts/sim-phone.ts" "$QR_URL" "$BIN/twindesk" "$ROOT"
-    "$BIN/twindesk-bridge" --root "$ROOT" --v3-root "$V3_ROOT" --bind 127.0.0.1:47888 >/dev/null 2>&1 &
-    BPID=$!
-    for _ in $(seq 1 30); do curl -sf http://127.0.0.1:47888/__td4__/parity >/dev/null && break; sleep 0.1; done
-    "$BUN_BIN" "$SCRIPT_DIR/scripts/verify-ui.ts" http://127.0.0.1:47888/linux/app.html
-    "$BUN_BIN" "$SCRIPT_DIR/scripts/verify-features.ts" http://127.0.0.1:47888/linux/app.html "$ROOT"
+    "$BIN/twindesk-ui" --root "$ROOT" --v3-root "$V3_ROOT" --dev-http 127.0.0.1:47888 --print-url >"$READY_FILE" 2>/dev/null &
+    UPID=$!
+    UI_URL=""
+    for _ in $(seq 1 40); do
+      if grep -q '^READY ' "$READY_FILE" 2>/dev/null; then
+        UI_URL="$(awk '/^READY /{print $2; exit}' "$READY_FILE")"
+        break
+      fi
+      sleep 0.1
+    done
+    [ -n "$UI_URL" ] || { echo "Timed out waiting for twindesk-ui --dev-http READY line" >&2; exit 1; }
+    "$BUN_BIN" "$SCRIPT_DIR/scripts/verify-ui.ts" "$UI_URL"
+    "$BUN_BIN" "$SCRIPT_DIR/scripts/verify-features.ts" "$UI_URL" "$ROOT"
     "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null
-    kill "$BPID" 2>/dev/null || true
+    kill "$UPID" 2>/dev/null || true
     wait "$DPID" 2>/dev/null || true
     trap - EXIT
-    rm -rf "$ROOT"
+    rm -rf "$ROOT" "$READY_FILE"
     echo "VERIFY-ALL OK"
     ;;
 
   clean-tmp)
-    rm -rf "$CARGO_TARGET_DIR/debug" /tmp/td4-dev* /tmp/td4-smoke*
+    rm -rf "$CARGO_TARGET_DIR/debug" /tmp/td4-dev* /tmp/td4-smoke* /tmp/td4-verify*
     df -h /tmp /home
     ;;
 
   *)
-    echo "Usage: ./dev.sh <dev|dev-pair|dev-bridge [port]|parity|smoke|test|lint|release|bench|clean-tmp>"
+    echo "Usage: ./dev.sh <dev|dev-pair|dev-bridge [port]|parity|smoke|test|lint|release|bench|verify-all|clean-tmp>"
     ;;
 esac

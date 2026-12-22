@@ -1,6 +1,6 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
-//! Binary length-prefixed `postcard` local IPC between `twindeskd` and `twindesk-cli` / `twindesk-ui`.
-//! Replaces localhost HTTP/JSON control endpoints to eliminate CSRF, DNS rebinding, and browser-extension threats.
+//! Binary length-prefixed `postcard` local IPC between `twindeskd` and `twindesk` / `twindesk-ui`.
+//! Uses `0600` Unix domain sockets with `SO_PEERCRED` UID enforcement + real-time push `Subscribe`.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -9,7 +9,8 @@ pub use twindesk_proto::kvm::KvmPhase;
 use crate::config::SessionMode;
 use crate::peer_manager::ConnectedPeer;
 
-pub const MAX_IPC_FRAME: usize = 4 * 1024 * 1024;
+/// Matches `MAX_WS_PAYLOAD` (16 MiB) so large `media.view` / `phone.apps` PhoneHub payloads never fail IPC.
+pub const MAX_IPC_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -106,9 +107,32 @@ pub struct AdbDeviceInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSnapshot {
+    pub status: DaemonStatus,
+    pub peers: Vec<ConnectedPeer>,
+    pub discovered: Vec<DiscoveredPeer>,
+    pub displays: Vec<DisplayRect>,
+    pub paired: Vec<PairedPeerInfo>,
+    pub pending_pair: Option<PendingPairInfo>,
+    pub notifs: Vec<NotifItem>,
+    pub ui_prefs_json: String,
+    pub autostart: bool,
+    pub hub_tail_seq: u64,
+}
+
+/// Real-time push frame emitted over a long-lived `IpcRequest::Subscribe` Unix socket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonPushEvent {
+    StateChanged,
+    HubEvent(HubEvent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
+    GetSnapshot,
+    Subscribe,
     ListPeers,
     ListDiscovered,
     ListDisplays,
@@ -122,6 +146,9 @@ pub enum IpcRequest {
     ForgetPaired {
         id: String,
     },
+    DisconnectPeer {
+        id: String,
+    },
     InvitePeer {
         device_id: String,
     },
@@ -132,10 +159,9 @@ pub enum IpcRequest {
         after_seq: u64,
     },
     ListNotifs,
-    StartMedia {
-        target_fps: u32,
+    SetUiPrefs {
+        json: String,
     },
-    StopMedia,
     SelectPeer {
         device_id: String,
     },
@@ -205,13 +231,13 @@ pub struct DaemonStatus {
     pub peer_count: usize,
     pub phone: Option<PhoneInfo>,
     pub hub_state_json: Option<String>,
+    pub call_state_json: Option<String>,
+    pub phone_apps_json: Option<String>,
     pub last_clip_preview: Option<String>,
     pub clip_history: Vec<String>,
     pub received_files: u64,
     pub rx_kvm_moves: u64,
     pub rx_kvm_keys: u64,
-    pub media_running: bool,
-    pub media_pid: Option<u32>,
     pub stack_summary: String,
 }
 
@@ -220,6 +246,7 @@ pub struct DaemonStatus {
 pub enum IpcResponse {
     Pong,
     Status(DaemonStatus),
+    Snapshot(DaemonSnapshot),
     Peers(Vec<ConnectedPeer>),
     Discovered(Vec<DiscoveredPeer>),
     Displays(Vec<DisplayRect>),
@@ -237,11 +264,6 @@ pub enum IpcResponse {
     PairedList(Vec<PairedPeerInfo>),
     Notifs(Vec<NotifItem>),
     HubEvents(Vec<HubEvent>),
-    MediaState {
-        running: bool,
-        pid: Option<u32>,
-        hw_accel: bool,
-    },
     PeerConnected {
         device_id: String,
         name: String,
