@@ -1455,9 +1455,7 @@ fn render_shim_js(token: &str) -> String {
     )
 }
 
-const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (unconditional — independent of DMA-BUF fallback).
- * Cuts scroll/hover/toggle CPU on both software and low-power iGPU rendering while preserving
- * the exact dark glass palette and layout without modifying upstream v3 stylesheets. */
+const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (GPU DMA-BUF mode keeps full frosted glass parity). */
 #content {
   scrollbar-gutter: stable;
 }
@@ -1465,15 +1463,6 @@ const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (uncondit
 .page:not([hidden]) .page-head,
 .page:not([hidden]) .page-body > * {
   animation: none !important;
-}
-/* Kill expensive sticky backdrop-filter readbacks & full-overlay blurs */
-*, *::before, *::after {
-  backdrop-filter: none !important;
-  -webkit-backdrop-filter: none !important;
-}
-.glass .page:has(.sections) .page-head,
-.glass .updater-banner {
-  background: rgba(24, 24, 28, 0.94) !important;
 }
 /* Pause decorative & infinite idle animations */
 .spin,
@@ -1503,6 +1492,18 @@ const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (uncondit
 .switch::after {
   width: 18px !important;
   transition: transform 0.14s ease-out !important;
+}
+"#;
+
+const NATIVE_SW_CSS: &str = r#"/* Software/SHM fallback only (WEBKIT_DISABLE_DMABUF_RENDERER=1 or WEBKIT_DMABUF_RENDERER_FORCE_SHM=1).
+ * Disables expensive CPU backdrop-filter readbacks while preserving the dark palette and layout. */
+*, *::before, *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.glass .page:has(.sections) .page-head,
+.glass .updater-banner {
+  background: rgba(24, 24, 28, 0.94) !important;
 }
 "#;
 
@@ -1649,12 +1650,24 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     }
 
     if method == "GET" && clean_path == "/__td4__/native.css" {
-        let _ = write_http_with_cache(
+        let sw_render = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER")
+            .ok()
+            .as_deref()
+            == Some("1")
+            || std::env::var("WEBKIT_DMABUF_RENDERER_FORCE_SHM")
+                .ok()
+                .as_deref()
+                == Some("1");
+        let css = if sw_render {
+            format!("{NATIVE_CSS}{NATIVE_SW_CSS}")
+        } else {
+            NATIVE_CSS.to_string()
+        };
+        let _ = write_http(
             &mut stream,
             "200 OK",
             "text/css; charset=utf-8",
-            "public, max-age=3600",
-            NATIVE_CSS.as_bytes(),
+            css.as_bytes(),
         )
         .await;
         return;
