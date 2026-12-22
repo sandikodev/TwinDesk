@@ -166,7 +166,19 @@ try {
     throw new Error(`Home QR canvas check failed: ${JSON.stringify(qrCheck)}`);
   }
 
-  // 2. Anti-Flicker Check: switching tabs must trigger ZERO SSE state pushes!
+  // 2. Anti-Flicker Check: verify CSP-safe native.css applied (no rise opacity:0 flash, stable scrollbar) + 0 SSE bounces!
+  const cssFix = await evalJs<{ anim: string; gutter: string }>(`(() => {
+    const ph = document.querySelector('.page:not([hidden]) .page-head');
+    const content = document.getElementById('content');
+    return {
+      anim: ph ? getComputedStyle(ph).animationName : 'missing',
+      gutter: content ? getComputedStyle(content).scrollbarGutter : 'missing',
+    };
+  })()`);
+  if (cssFix.anim !== 'none' || !cssFix.gutter.includes('stable')) {
+    throw new Error(`native.css anti-flicker rules not active (CSP blocked?): ${JSON.stringify(cssFix)}`);
+  }
+
   await evalJs(`(() => {
     window.__td4StatePushes = 0;
     window.__td4HubEvents = [];
@@ -359,6 +371,10 @@ try {
   await evalJs('window.macshare.v4StopMedia()');
   await evalJs(`window.macshare.setKvm({ shared: true, pcSide: 'right', resistance: 20 })`);
   await evalJs('window.macshare.clearHistory()');
+  const clearedState = await evalJs<any>('window.macshare.getState()');
+  if ((clearedState?.clipboard?.history?.length || 0) !== 0) {
+    throw new Error(`Expected clearHistory() to empty clipboard.history, got ${JSON.stringify(clearedState?.clipboard?.history)}`);
+  }
 
   await Bun.sleep(650);
   const finalState = await evalJs<any>('window.macshare.getState()');
@@ -371,9 +387,6 @@ try {
   }
   if ((finalState?.notifs?.recent?.length || 0) < 1) {
     throw new Error('Expected notification in state.notifs.recent');
-  }
-  if ((finalState?.clipboard?.history?.length || 0) !== 0) {
-    throw new Error('Expected clearHistory() to empty clipboard.history');
   }
   if (hubCount < 1) {
     throw new Error('Expected live PhoneHub SSE events in browser');

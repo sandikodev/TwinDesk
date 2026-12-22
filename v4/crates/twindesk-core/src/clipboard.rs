@@ -72,10 +72,9 @@ impl ClipboardEngine {
     }
 
     pub fn clear_history(&mut self) {
+        // Keep `last_text` and `last_png_hash` intact so the Wayland clipboard watcher
+        // does not immediately re-ingest the same OS clipboard item right after clearing.
         self.history.clear();
-        self.last_text = None;
-        self.last_png = None;
-        self.last_png_hash = None;
     }
 }
 

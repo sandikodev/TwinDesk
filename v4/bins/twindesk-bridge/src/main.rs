@@ -49,6 +49,7 @@ pub const BACKED_METHODS: &[&str] = &[
     "wallpaper",
     "phoneAssets",
     "soundSpeakers",
+    "soundVolume",
     "copyText",
     "copyLiteral",
     "copyHistory",
@@ -673,6 +674,7 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             json!({ "apk": false, "adb": false, "wallpaper": wall.unwrap_or_default() })
         }
         "soundSpeakers" => json!({ "ok": true }),
+        "soundVolume" => json!({ "ok": true, "volume": 100, "muted": false }),
         "pairWith" | "connectPhone" | "connectGuest" => {
             let id = args.first().and_then(Value::as_str).unwrap_or("").to_string();
             push_state = true;
@@ -1313,17 +1315,33 @@ const SHIM_JS: &str = r#"// TwinDesk v4 Strangler-Fig Dev Shim (window.macshare 
   } catch (_) {
     document.addEventListener('DOMContentLoaded', () => wrapQr(window.Qr));
   }
-  // Keep WebKitGTK Wayland backdrop & page container GPU layers stably promoted across tab switches.
-  const pinLayers = () => {
-    if (document.getElementById('td4-layer-fix')) return;
-    const s = document.createElement('style');
-    s.id = 'td4-layer-fix';
-    s.textContent = '.glass body::before, #content, #sidebar { transform: translateZ(0); will-change: transform; backface-visibility: hidden; }';
-    (document.head || document.documentElement).appendChild(s);
-  };
-  if (document.head) pinLayers();
-  else document.addEventListener('DOMContentLoaded', pinLayers);
+  // Pre-build lazy sidebar pages once after initial paint so first-click tab switches never flash an empty skeleton.
+  window.addEventListener('load', () => {
+    setTimeout(() => {
+      try {
+        if (window.UI && typeof window.UI.buildPages === 'function') {
+          window.UI.buildPages();
+        }
+      } catch (_) {}
+    }, 350);
+  });
 })();
+"#;
+
+const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK Wayland smoothness (served from same origin for style-src 'self') */
+#content {
+  scrollbar-gutter: stable;
+}
+.glass body::before,
+#sidebar {
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
+/* Eliminate opacity:0 + translateY staggered re-render flash & sticky+backdrop-filter flicker on tab switches */
+.page:not([hidden]) .page-head,
+.page:not([hidden]) .page-body > * {
+  animation: none !important;
+}
 "#;
 
 async fn write_http_with_cache(
@@ -1412,6 +1430,18 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             "200 OK",
             "application/javascript; charset=utf-8",
             SHIM_JS.as_bytes(),
+        )
+        .await;
+        return;
+    }
+
+    if method == "GET" && path == "/__td4__/native.css" {
+        let _ = write_http_with_cache(
+            &mut stream,
+            "200 OK",
+            "text/css; charset=utf-8",
+            "public, max-age=3600",
+            NATIVE_CSS.as_bytes(),
         )
         .await;
         return;
@@ -1513,10 +1543,17 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             && let Ok(html) = String::from_utf8(bytes.clone())
             && let Some(idx) = html.find("<head>")
         {
-            let mut patched = String::with_capacity(html.len() + 64);
+            let mut patched = String::with_capacity(html.len() + 140);
             patched.push_str(&html[..idx + 6]);
             patched.push_str("\n  <script src=\"/__td4__/shim.js\"></script>");
-            patched.push_str(&html[idx + 6..]);
+            let rest = &html[idx + 6..];
+            if let Some(end_head) = rest.find("</head>") {
+                patched.push_str(&rest[..end_head]);
+                patched.push_str("  <link rel=\"stylesheet\" href=\"/__td4__/native.css\">\n");
+                patched.push_str(&rest[end_head..]);
+            } else {
+                patched.push_str(rest);
+            }
             bytes = patched.into_bytes();
             cache_ctl = "no-store";
         }

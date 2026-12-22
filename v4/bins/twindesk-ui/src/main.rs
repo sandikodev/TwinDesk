@@ -156,6 +156,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             env::set_var("GTK_THEME", "Adwaita:dark");
         }
     }
+    // WebKitGTK 2.42+ DMA-BUF Wayland swap frequently flashes/tears on wlroots (Sway/SwayFX/Hyprland)
+    // + Mesa when toggling composited DOM pages. Default to clean synchronous presentation unless overridden.
+    if env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        && env::var_os("WAYLAND_DISPLAY").is_some()
+    {
+        // SAFETY: Called on main thread before any GTK/WebKit threads exist.
+        unsafe {
+            env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
 
     let mut args = env::args().skip(1);
     let mut root: Option<PathBuf> = None;
