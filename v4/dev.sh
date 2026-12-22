@@ -41,6 +41,10 @@ case "$cmd" in
       rm -f "$ROOT/run/control.sock"
     fi
     trap 'kill "${DPID:-}" "${TPID:-}" 2>/dev/null || true' EXIT INT TERM
+    if ss -tulnp 2>/dev/null | grep -qE ':(47800|47801)\b'; then
+      echo -e "\033[33m[WARN]\033[0m Port 47800/47801 sedang dipakai proses lain (kemungkinan Electron /opt/TwinDesk/twindesk)!"
+      echo -e "       Tutup TwinDesk v3 dulu agar discovery LAN & QR pairing HP langsung masuk ke Rust twindeskd."
+    fi
     "$BIN/twindeskd" --root "$ROOT" --bind 0.0.0.0:47800 &
     DPID=$!
     wait_sock "$ROOT/run/control.sock"
@@ -200,6 +204,7 @@ case "$cmd" in
     BPID=$!
     for _ in $(seq 1 30); do curl -sf http://127.0.0.1:47888/__td4__/parity >/dev/null && break; sleep 0.1; done
     "$BUN_BIN" "$SCRIPT_DIR/scripts/verify-ui.ts" http://127.0.0.1:47888/linux/app.html
+    "$BUN_BIN" "$SCRIPT_DIR/scripts/verify-features.ts" http://127.0.0.1:47888/linux/app.html "$ROOT"
     "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null
     kill "$BPID" 2>/dev/null || true
     wait "$DPID" 2>/dev/null || true

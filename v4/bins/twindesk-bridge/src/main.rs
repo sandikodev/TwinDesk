@@ -745,7 +745,6 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
         }
         "refreshFound" => match rpc(&st.sock, &IpcRequest::ListDiscovered).await {
             Ok(IpcResponse::Discovered(list)) => {
-                push_state = true;
                 json!({ "ok": true, "count": list.len() })
             }
             Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
@@ -1062,8 +1061,9 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
         "setTab" => {
             if let Some(tab) = args.first().and_then(Value::as_str) {
                 st.prefs.lock().await.tab = tab.into();
-                push_state = true;
             }
+            // Do NOT bounce a full SSE state broadcast back to the renderer on tab switch:
+            // the UI already transitioned locally, and an immediate SSE push causes double-render flicker.
             json!({ "ok": true })
         }
         "setKvm" => {
@@ -1256,8 +1256,11 @@ const SHIM_JS: &str = r#"// TwinDesk v4 Strangler-Fig Dev Shim (window.macshare 
     },
   });
 
+  let lastStateRaw = '';
   const es = new EventSource('/__td4__/events');
   es.onmessage = (ev) => {
+    if (ev.data === lastStateRaw) return;
+    lastStateRaw = ev.data;
     try {
       const st = JSON.parse(ev.data);
       for (const fn of listeners.state) {
@@ -1273,8 +1276,71 @@ const SHIM_JS: &str = r#"// TwinDesk v4 Strangler-Fig Dev Shim (window.macshare 
       }
     } catch (_) {}
   });
+
+  // Fix upstream ui-home.js calling Qr.canvas(url, 132) where 2nd arg is per-module px (creates
+  // a 6996x6996 / 195 MiB canvas that exceeds WebKitGTK's 4096px GPU backing limit and renders white).
+  const wrapQr = (qObj) => {
+    if (!qObj || qObj.__td4Patched || typeof qObj.canvas !== 'function') return qObj;
+    const orig = qObj.canvas;
+    qObj.canvas = (text, px = 4) => {
+      let modPx = px;
+      if (typeof px === 'number' && px > 24) {
+        try {
+          const q = qObj.encode(text);
+          const n = q.size + 8;
+          modPx = Math.max(2, Math.floor((px * (window.devicePixelRatio || 1)) / n));
+        } catch (_) {
+          modPx = 4;
+        }
+      }
+      const c = orig(text, modPx);
+      if (typeof px === 'number' && px > 24) {
+        c.style.width = px + 'px';
+        c.style.height = px + 'px';
+      }
+      return c;
+    };
+    qObj.__td4Patched = true;
+    return qObj;
+  };
+  let _qrVal = undefined;
+  try {
+    Object.defineProperty(window, 'Qr', {
+      configurable: true,
+      get() { return _qrVal; },
+      set(v) { _qrVal = wrapQr(v); },
+    });
+  } catch (_) {
+    document.addEventListener('DOMContentLoaded', () => wrapQr(window.Qr));
+  }
+  // Keep WebKitGTK Wayland backdrop & page container GPU layers stably promoted across tab switches.
+  const pinLayers = () => {
+    if (document.getElementById('td4-layer-fix')) return;
+    const s = document.createElement('style');
+    s.id = 'td4-layer-fix';
+    s.textContent = '.glass body::before, #content, #sidebar { transform: translateZ(0); will-change: transform; backface-visibility: hidden; }';
+    (document.head || document.documentElement).appendChild(s);
+  };
+  if (document.head) pinLayers();
+  else document.addEventListener('DOMContentLoaded', pinLayers);
 })();
 "#;
+
+async fn write_http_with_cache(
+    stream: &mut TcpStream,
+    status: &str,
+    ctype: &str,
+    cache_control: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
+    let header = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: {cache_control}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body).await?;
+    stream.flush().await
+}
 
 async fn write_http(
     stream: &mut TcpStream,
@@ -1282,13 +1348,7 @@ async fn write_http(
     ctype: &str,
     body: &[u8],
 ) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(body).await?;
-    stream.flush().await
+    write_http_with_cache(stream, status, ctype, "no-store", body).await
 }
 
 async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
@@ -1374,6 +1434,13 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         if stream.write_all(sse_hdr.as_bytes()).await.is_err() {
             return;
         }
+        let state_diff_key = |v: &Value| -> String {
+            let mut cloned = v.clone();
+            if let Some(ui) = cloned.get_mut("ui").and_then(Value::as_object_mut) {
+                ui.remove("tab");
+            }
+            cloned.to_string()
+        };
         let mut last_sent = String::new();
         if let Ok(initial) = query_v3_state(&st).await {
             let s = initial.to_string();
@@ -1381,7 +1448,7 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             if stream.write_all(msg.as_bytes()).await.is_err() {
                 return;
             }
-            last_sent = s;
+            last_sent = state_diff_key(&initial);
         }
         let mut rx = st.events_tx.subscribe();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -1390,10 +1457,13 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             tokio::select! {
                 ev = rx.recv() => {
                     let Ok(payload) = ev else { break };
-                    if payload != last_sent {
+                    let key = serde_json::from_str::<Value>(&payload)
+                        .map(|v| state_diff_key(&v))
+                        .unwrap_or_else(|_| payload.clone());
+                    if key != last_sent {
                         let msg = format!("data: {payload}\n\n");
                         if stream.write_all(msg.as_bytes()).await.is_err() { break; }
-                        last_sent = payload;
+                        last_sent = key;
                     }
                 }
                 _ = tick.tick() => {
@@ -1405,11 +1475,12 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
                         }
                     }
                     if let Ok(v) = query_v3_state(&st).await {
-                        let s = v.to_string();
-                        if s != last_sent {
+                        let key = state_diff_key(&v);
+                        if key != last_sent {
+                            let s = v.to_string();
                             let msg = format!("data: {s}\n\n");
                             if stream.write_all(msg.as_bytes()).await.is_err() { break; }
-                            last_sent = s;
+                            last_sent = key;
                         }
                     }
                 }
@@ -1437,6 +1508,7 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
         && let Some(file_path) = safe_static_path(&st.v3_root, path)
         && let Ok(mut bytes) = fs::read(&file_path)
     {
+        let mut cache_ctl = "public, max-age=3600";
         if path.split('?').next() == Some("/linux/app.html")
             && let Ok(html) = String::from_utf8(bytes.clone())
             && let Some(idx) = html.find("<head>")
@@ -1446,8 +1518,16 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
             patched.push_str("\n  <script src=\"/__td4__/shim.js\"></script>");
             patched.push_str(&html[idx + 6..]);
             bytes = patched.into_bytes();
+            cache_ctl = "no-store";
         }
-        let _ = write_http(&mut stream, "200 OK", content_type(&file_path), &bytes).await;
+        let _ = write_http_with_cache(
+            &mut stream,
+            "200 OK",
+            content_type(&file_path),
+            cache_ctl,
+            &bytes,
+        )
+        .await;
         return;
     }
 
@@ -1464,6 +1544,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bind: SocketAddr = "127.0.0.1:47880".parse()?;
     let mut once = false;
     let mut print_url = false;
+    let mut fallback_ephemeral = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--root" => root = args.next().map(PathBuf::from),
@@ -1479,6 +1560,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--once" => once = true,
             "--print-url" => print_url = true,
+            "--fallback-ephemeral" => fallback_ephemeral = true,
             _ => {}
         }
     }
@@ -1513,7 +1595,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let listener = TcpListener::bind(bind).await?;
+    let listener = match TcpListener::bind(bind).await {
+        Ok(l) => l,
+        Err(_) if fallback_ephemeral && bind.port() != 0 => {
+            TcpListener::bind(SocketAddr::new(bind.ip(), 0)).await?
+        }
+        Err(e) => return Err(e.into()),
+    };
     let local = listener.local_addr()?;
     if print_url {
         println!("READY http://{local}/linux/app.html");
