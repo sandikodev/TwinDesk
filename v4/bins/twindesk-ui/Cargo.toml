@@ -3,7 +3,7 @@ name = "twindesk-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Zero-GC on-demand native Wayland status dashboard & StatusNotifierItem tray (zero Electron/WebKitGTK)."
+description = "Native GTK3 + WebKitGTK 4.1 desktop window hosting the TwinDesk UI over Rust twindeskd + StatusNotifierItem tray (zero Electron)."
 
 [dependencies]
 libc.workspace = true
@@ -12,6 +12,4 @@ twindesk-core.workspace = true
 twindesk-os.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-wayland-client.workspace = true
-wayland-protocols.workspace = true
 zbus.workspace = true

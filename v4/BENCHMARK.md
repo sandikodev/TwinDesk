@@ -45,7 +45,7 @@ cargo run --release -p twindesk-proto --example bench_aead
 | Binary | Role | Stripped LTO Size |
 |---|---|---:|
 | `twindeskd` | Core zero-GC daemon (QUIC v2 + v1 TLS/WSS smartphone server, live `evdev` KVM capture + `/dev/uinput`, 2-way text+PNG clipboard, ADB, WoL, LAN discovery, `MediaSupervisor`) | `5.6 MiB` |
-| `twindesk-ui` | 4-tab `720×460` native Wayland `xdg_shell` + `wl_shm` UI (pure-Rust ISO 18004 QR code, interactive Allow/Deny pairing banner) + `zbus` `StatusNotifierItem` tray | `2.0 MiB` |
+| `twindesk-ui` | Native GTK3 + WebKitGTK 4.1 desktop window hosting the exact original TwinDesk UI (0 Electron/Node/Chromium) + `zbus` `StatusNotifierItem` tray | `1.8 MiB` |
 | `twindesk-sysd` | Polkit-gated D-Bus helper (`org.twindesk.System1`, `/dev/uinput` FD-passing, zero `/bin/sh`) | `1.9 MiB` |
 | `twindesk` | Thin binary IPC CLI over `0600` Unix socket | `564 KiB` |
 | `twindesk-media` | Sandboxed fault-isolated media worker (`memfd` `ShmRing`, DRM/PipeWire/GStreamer probe, `PR_SET_DUMPABLE=0` + `PR_SET_NO_NEW_PRIVS=1`) | `323 KiB` |
@@ -60,6 +60,6 @@ cargo run --release -p twindesk-proto --example bench_aead
   - Verified live with a real physical Android smartphone (`itel P55`) over pure-Rust TLS/WSS v1 QR pairing + persistent `0600` `paired.json` + PhoneHub.
   - Automated Bun simulator (`scripts/sim-phone.ts`): TLS+WSS QR SAS pairing + `phone.info` + text & 2-chunk PNG clipboard (`clip.image.part`) + bidirectional Phone↔Host SHA-256 verified file transfers (`SIM-PHONE PASS`).
   - Headless Chrome CDP UI audit (`scripts/verify-ui.ts`): **49/49 tabs**, `Favicon: 200`, live QR Canvas, **`0` HTTP >=400**, **`0` JS errors**, **`0` GAP warnings**.
-- **Native Wayland 4-Tab + QR UI & Tray (`twindesk-ui`)**:
-  - `--once`: committed a live `720×460` (`1,324,800` B) ARGB8888 Wayland frame with native scannable QR matrix, 4 interactive tabs (`HOME`, `CONNECT`, `KVM/MEDIA`, `ACTIVITY`), and interactive `ALLOW`/`DENY` pairing banner — zero Electron, zero Chromium, zero WebKitGTK.
+- **Native GTK3 + WebKitGTK 4.1 UI & Tray (`twindesk-ui`)**:
+  - `--once`: launched a real `1120×720` native Wayland GTK3 + WebKitGTK 4.1 window via `dlopen`, auto-spawned private ephemeral `twindesk-bridge`, loaded the 100% original TwinDesk UI (`loaded=true, title="TwinDesk"`), and verified live `window.macshare` IPC — zero Electron, zero Node.js, zero Chromium.
   - `--tray --once`: registered native Freedesktop `org.kde.StatusNotifierItem` over `zbus` (`watcher_registered=true` on live Waybar/SwayFX).

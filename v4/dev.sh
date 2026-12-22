@@ -47,8 +47,8 @@ case "$cmd" in
     "$BIN/twindesk" --root "$ROOT" status
     "$BIN/twindesk-ui" --root "$ROOT" --tray &
     TPID=$!
-    echo "Opening 4-tab native Wayland twindesk-ui with scannable QR (zero browser, zero Electron; pass --fresh to wipe pairing)..."
-    "$BIN/twindesk-ui" --root "$ROOT" || true
+    echo "Opening native GTK3 + WebKitGTK TwinDesk window (100% original UI, 0 Electron, 0 Browser; pass --fresh to wipe pairing)..."
+    "$BIN/twindesk-ui" --root "$ROOT" --v3-root "$V3_ROOT" || true
     [ -S "$ROOT/run/control.sock" ] && "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null 2>&1 || true
     wait "$DPID" 2>/dev/null || true
     ;;
@@ -73,8 +73,8 @@ case "$cmd" in
     "$BIN/twindesk" --root "$RA" status
     echo "=== Node B ==="
     "$BIN/twindesk" --root "$RB" status
-    echo "Opening native Wayland twindesk-ui attached to Node A..."
-    "$BIN/twindesk-ui" --root "$RA" || true
+    echo "Opening native TwinDesk UI attached to Node A..."
+    "$BIN/twindesk-ui" --root "$RA" --v3-root "$V3_ROOT" || true
     "$BIN/twindesk" --root "$RA" shutdown || true
     "$BIN/twindesk" --root "$RB" shutdown || true
     wait "$PA" "$PB" 2>/dev/null || true
@@ -153,7 +153,7 @@ case "$cmd" in
     sleep 0.15
     "$BIN/twindesk" --root "$RA" status | grep -E 'media|peers|stack'
     "$BIN/twindesk-bridge" --root "$RA" --v3-root "$V3_ROOT" --once
-    "$BIN/twindesk-ui" --root "$RA" --once || true
+    "$BIN/twindesk-ui" --root "$RA" --v3-root "$V3_ROOT" --once || true
     "$BIN/twindesk-ui" --root "$RA" --tray --once || true
 
     echo "Node A RSS: $(awk '/VmRSS/{print $2" "$3}' "/proc/$PA/status")"

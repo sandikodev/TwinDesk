@@ -6,7 +6,7 @@ pkgdesc="Zero-GC Rust core daemon and native desktop tools for TwinDesk (experim
 arch=('x86_64' 'aarch64')
 url="https://github.com/sandikodev/TwinDesk"
 license=('GPL-3.0-only')
-depends=('gcc-libs' 'dbus' 'wayland')
+depends=('gcc-libs' 'dbus' 'wayland' 'gtk3' 'webkit2gtk-4.1')
 makedepends=('cargo' 'pkgconf')
 optdepends=(
   'pipewire: native Wayland screen capture, audio loopback, and virtual camera'
@@ -38,8 +38,14 @@ package() {
   install -Dm755 target/release/twindeskd "$pkgdir/usr/bin/twindeskd"
   install -Dm755 target/release/twindesk "$pkgdir/usr/bin/twindesk"
   install -Dm755 target/release/twindesk-ui "$pkgdir/usr/bin/twindesk-ui"
+  install -Dm755 target/release/twindesk-bridge "$pkgdir/usr/libexec/twindesk/twindesk-bridge"
   install -Dm755 target/release/twindesk-sysd "$pkgdir/usr/libexec/twindesk/twindesk-sysd"
   install -Dm755 target/release/twindesk-media "$pkgdir/usr/libexec/twindesk/twindesk-media"
+
+  # Read-only TwinDesk UI assets hosted by native WebKitGTK twindesk-ui
+  install -dm755 "$pkgdir/usr/share/twindesk/ui"
+  cp -a ../linux ../shared "$pkgdir/usr/share/twindesk/ui/"
+  chmod -R a+rX,go-w "$pkgdir/usr/share/twindesk/ui"
 
   # Declarative systemd units, Polkit policy, and udev rule (strict 0644)
   install -Dm644 packaging/systemd/twindeskd.service "$pkgdir/usr/lib/systemd/user/twindeskd.service"

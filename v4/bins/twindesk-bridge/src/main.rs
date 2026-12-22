@@ -358,7 +358,7 @@ fn build_v3_state(
             "paired": !paired_list.is_empty() || active_peer.is_some(),
             "macName": active_peer.map(|p| p.name.as_str()).or_else(|| phone_live.map(|p| p.name.as_str())).unwrap_or(""),
             "rtt": if active_peer.is_some() { json!(1) } else if phone_live.is_some() { json!(2) } else { Value::Null },
-            "address": status.v1_wss_addr,
+            "address": addrs.first().cloned().unwrap_or_else(|| status.v1_wss_addr.clone()),
             "transport": if phone_live.is_some() { "v1-wss" } else { "quic-v2" },
             "pair": pair_banner,
         },
@@ -1463,6 +1463,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut v3_root = PathBuf::from("..");
     let mut bind: SocketAddr = "127.0.0.1:47880".parse()?;
     let mut once = false;
+    let mut print_url = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--root" => root = args.next().map(PathBuf::from),
@@ -1477,6 +1478,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             "--once" => once = true,
+            "--print-url" => print_url = true,
             _ => {}
         }
     }
@@ -1513,6 +1515,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = TcpListener::bind(bind).await?;
     let local = listener.local_addr()?;
+    if print_url {
+        println!("READY http://{local}/linux/app.html");
+    }
     eprintln!("TwinDesk v4 Strangler-Fig Dev Bridge listening on http://{local}/linux/app.html");
     eprintln!("  v3 UI root  : {}", state.v3_root.display());
     eprintln!("  twindeskd   : {}", state.sock.display());

@@ -24,7 +24,7 @@ We built an isolated Rust Edition 2024 workspace under `v4/` with **full v1 wire
 - `twindesk-os` — Narrow OS adapter traits with pure-Rust Linux implementations: Wayland `wl_output`/`zxdg_output_v1` & `zwlr_data_control_v1`, `x11rb` RandR/`XTest`, `/dev/uinput`, `/dev/input/event*` `evdev` probe, `zbus` notifications, and XDG `ScreenCast` portal (`persist_mode = 2` restore tokens).
 - **5 Core Native Binaries** (`10.4 MiB` total stripped LTO; `11.3 MiB` with optional dev `twindesk-bridge`):
   - `twindeskd` (`5.6 MiB`) — Headless zero-GC core daemon (QUIC v2 + v1 TLS/WSS smartphone server, live `evdev` KVM capture + `/dev/uinput`, 2-way text+PNG clipboard, ADB, WoL, PhoneHub, `MediaSupervisor`).
-  - `twindesk-ui` (`2.0 MiB`) — 4-tab `720×460` native Wayland `xdg_shell` + `wl_shm` UI with pure-Rust ISO 18004 QR code & interactive Allow/Deny pairing banner + `zbus` `StatusNotifierItem` tray (`0 MiB` RSS when closed).
+  - `twindesk-ui` (`1.8 MiB`) — Native GTK3 + WebKitGTK 4.1 desktop window hosting the 100% original TwinDesk UI over Rust `twindeskd` (0 Electron/Node/Chromium) + `zbus` `StatusNotifierItem` tray (`0 MiB` RSS when closed), enabling incremental GPUI/Iced migration without UI/UX regressions.
   - `twindesk-sysd` (`1.9 MiB`) — Polkit-gated `org.twindesk.System1` D-Bus helper for `/dev/uinput` FD-passing (zero `/bin/sh`).
   - `twindesk` (`564 KiB`) — Thin binary IPC CLI.
   - `twindesk-media` (`323 KiB`) — Sandboxed fault-isolated media worker (`memfd` `ShmRing`, `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, zero TLS/QUIC keys; `SIGKILL` crashes do not affect `twindeskd`).

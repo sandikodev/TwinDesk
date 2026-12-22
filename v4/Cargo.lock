@@ -1219,8 +1219,6 @@ dependencies = [
  "tokio",
  "twindesk-core",
  "twindesk-os",
- "wayland-client",
- "wayland-protocols",
  "zbus",
 ]
 
