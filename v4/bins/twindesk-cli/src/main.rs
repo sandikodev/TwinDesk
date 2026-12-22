@@ -29,7 +29,7 @@ async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn st
 }
 
 fn usage() -> &'static str {
-    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|qr|pending|allow|deny|paired|forget <id>|notifs|media-start [fps]|media-stop|clip-read|dial <addr> <fp>|send-file <peer_id|phone> <path>|clip-send <peer_id|*> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|kvm-capture <on|off> [edge] [resistance_px]|notify <summary> <body>|shutdown>"
+    "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|qr|pending|allow|deny|paired|forget <id>|notifs|media-start [fps]|media-stop|clip-read|clip-clear|adb-devices|adb-reverse <serial> [port]|wol <mac>|autostart [on|off]|dial <addr> <fp>|send-file <peer_id|phone> <path>|clip-send <peer_id|*> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|kvm-capture <on|off> [edge] [resistance_px]|notify <summary> <body>|shutdown>"
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -74,6 +74,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Some("media-stop") => IpcRequest::StopMedia,
         Some("clip-read") => IpcRequest::ReadClipboard,
+        Some("clip-clear") => IpcRequest::ClearClipHistory,
+        Some("adb-devices") => IpcRequest::ListAdbDevices,
+        Some("adb-reverse") if rest.len() >= 2 => IpcRequest::AdbReverse {
+            serial: rest[1].clone(),
+            port: rest.get(2).and_then(|s| s.parse().ok()).unwrap_or(0),
+        },
+        Some("wol") if rest.len() >= 2 => IpcRequest::WakeLan {
+            mac: rest[1].clone(),
+        },
+        Some("autostart") => match rest.get(1).map(String::as_str) {
+            Some("on" | "true" | "1") => IpcRequest::SetAutostart { enabled: true },
+            Some("off" | "false" | "0") => IpcRequest::SetAutostart { enabled: false },
+            _ => IpcRequest::GetAutostart,
+        },
         Some("dial") if rest.len() >= 3 => IpcRequest::DialPeer {
             addr: rest[1].clone(),
             fingerprint: rest[2].clone(),
@@ -278,6 +292,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(t) => println!("{t}"),
             None => println!("(clipboard empty or non-text)"),
         },
+        IpcResponse::AdbDevices(devs) => {
+            if devs.is_empty() {
+                println!("No ADB devices attached.");
+            } else {
+                for d in devs {
+                    println!("{} [{}] {}", d.serial, d.state, d.model);
+                }
+            }
+        }
+        IpcResponse::Autostart(on) => println!("autostart: {}", if on { "on" } else { "off" }),
         IpcResponse::Notified { id } => println!("notified id={id}"),
         IpcResponse::Ok => println!("ok"),
         IpcResponse::Error(e) => return Err(e.into()),

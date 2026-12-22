@@ -51,7 +51,19 @@ pub const BACKED_METHODS: &[&str] = &[
     "soundSpeakers",
     "copyText",
     "copyLiteral",
+    "copyHistory",
+    "clearHistory",
     "sendFiles",
+    "openReceivedFolder",
+    "notifReply",
+    "deviceDo",
+    "wakePeer",
+    "setWake",
+    "checkWake",
+    "setStartup",
+    "openLink",
+    "adbDevices",
+    "adbReverse",
     "setLook",
     "setLanguage",
     "setTab",
@@ -801,6 +813,182 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             .await;
             push_state = true;
             json!({ "ok": true })
+        }
+        "copyHistory" => {
+            let item = args.first();
+            let text = if let Some(s) = item.and_then(Value::as_str) {
+                Some(s.to_string())
+            } else if let Some(idx) = item.and_then(Value::as_u64) {
+                if let Ok(IpcResponse::Status(s)) = rpc(&st.sock, &IpcRequest::GetStatus).await {
+                    s.clip_history.get(idx as usize).cloned()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(t) = text {
+                let _ = rpc(
+                    &st.sock,
+                    &IpcRequest::SendClipboard {
+                        peer_id: "*".into(),
+                        text: t,
+                    },
+                )
+                .await;
+                push_state = true;
+                json!({ "ok": true })
+            } else {
+                json!({ "ok": false, "error": "history item not found" })
+            }
+        }
+        "clearHistory" => {
+            let _ = rpc(&st.sock, &IpcRequest::ClearClipHistory).await;
+            push_state = true;
+            json!({ "ok": true })
+        }
+        "notifReply" => {
+            if let Some(obj) = args.first().and_then(Value::as_object) {
+                let mut msg = obj.clone();
+                if !msg.contains_key("t") {
+                    let kind = msg
+                        .get("action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("reply");
+                    let t = match kind {
+                        "dismiss" => "notif.dismiss",
+                        "act" => "notif.act",
+                        _ => "notif.reply",
+                    };
+                    msg.insert("t".into(), json!(t));
+                }
+                let _ = rpc(
+                    &st.sock,
+                    &IpcRequest::PhoneSendJson {
+                        json: Value::Object(msg).to_string(),
+                    },
+                )
+                .await;
+                json!({ "ok": true })
+            } else {
+                json!({ "ok": false, "error": "invalid notifReply payload" })
+            }
+        }
+        "deviceDo" => {
+            let msg = if let Some(obj) = args.first().and_then(Value::as_object) {
+                let mut m = obj.clone();
+                m.entry("t".to_string()).or_insert_with(|| json!("dev.do"));
+                Value::Object(m)
+            } else if let Some(act) = args.first().and_then(Value::as_str) {
+                json!({ "t": "dev.do", "do": act, "val": args.get(1).cloned().unwrap_or(Value::Null) })
+            } else {
+                json!({ "t": "dev.do" })
+            };
+            let _ = rpc(
+                &st.sock,
+                &IpcRequest::PhoneSendJson {
+                    json: msg.to_string(),
+                },
+            )
+            .await;
+            json!({ "ok": true })
+        }
+        "wakePeer" => {
+            let mac = args
+                .first()
+                .and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("mac").and_then(Value::as_str))
+                })
+                .unwrap_or("");
+            if mac.is_empty() {
+                json!({ "ok": false, "error": "missing MAC address" })
+            } else {
+                match rpc(&st.sock, &IpcRequest::WakeLan { mac: mac.into() }).await {
+                    Ok(IpcResponse::Ok) => json!({ "ok": true }),
+                    Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
+                    _ => json!({ "ok": true }),
+                }
+            }
+        }
+        "setWake" | "checkWake" => {
+            push_state = true;
+            json!({ "ok": true, "supported": true })
+        }
+        "setStartup" => {
+            let enabled = args.first().and_then(Value::as_bool).unwrap_or(false);
+            push_state = true;
+            match rpc(&st.sock, &IpcRequest::SetAutostart { enabled }).await {
+                Ok(IpcResponse::Autostart(on)) => json!({ "ok": true, "startup": on }),
+                Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
+                _ => json!({ "ok": true }),
+            }
+        }
+        "openReceivedFolder" => {
+            #[cfg(target_os = "linux")]
+            {
+                let dir = st
+                    .sock
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|r| r.join("cache").join("received"))
+                    .unwrap_or_else(|| AppPaths::resolve().cache_dir.join("received"));
+                let _ = fs::create_dir_all(&dir);
+                match twindesk_os::linux::open_target_xdg(&dir.display().to_string()) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            json!({ "ok": false })
+        }
+        "openLink" => {
+            let key = args.first().and_then(Value::as_str).unwrap_or("");
+            let url = match key {
+                "site" => "https://twindesk.app",
+                "siteAndroid" => "https://twindesk.app/android",
+                "siteIos" => "https://twindesk.app/ios",
+                "github" => "https://github.com/InukaAsith/TwinDesk",
+                s if s.starts_with("https://") || s.starts_with("http://") => s,
+                _ => "",
+            };
+            #[cfg(target_os = "linux")]
+            if !url.is_empty() {
+                match twindesk_os::linux::open_target_xdg(url) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(e) => json!({ "ok": false, "error": e }),
+                }
+            } else {
+                json!({ "ok": false, "error": "unknown link key" })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = url;
+                json!({ "ok": false })
+            }
+        }
+        "adbDevices" => match rpc(&st.sock, &IpcRequest::ListAdbDevices).await {
+            Ok(IpcResponse::AdbDevices(devs)) => json!({
+                "ok": true,
+                "devices": devs.into_iter().map(|d| json!({
+                    "serial": d.serial, "state": d.state, "model": d.model
+                })).collect::<Vec<_>>()
+            }),
+            Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "devices": [], "error": e }),
+            _ => json!({ "ok": false, "devices": [] }),
+        },
+        "adbReverse" => {
+            let serial = args.first().and_then(Value::as_str).unwrap_or("").to_string();
+            let port = args.get(1).and_then(Value::as_u64).unwrap_or(0) as u16;
+            if serial.is_empty() {
+                json!({ "ok": false, "error": "missing ADB serial" })
+            } else {
+                match rpc(&st.sock, &IpcRequest::AdbReverse { serial, port }).await {
+                    Ok(IpcResponse::Ok) => json!({ "ok": true }),
+                    Ok(IpcResponse::Error(e)) | Err(e) => json!({ "ok": false, "error": e }),
+                    _ => json!({ "ok": true }),
+                }
+            }
         }
         "sendFiles" => {
             let paths: Vec<String> = args

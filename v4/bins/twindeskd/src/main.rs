@@ -23,9 +23,9 @@ use tracing::{info, warn};
 use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
 use twindesk_core::ipc::{
-    DaemonStatus, DiscoveredPeer, DisplayRect, EvdevInfo, HubEvent, IpcRequest, IpcResponse,
-    MAX_IPC_FRAME, NotifItem, PairedPeerInfo, PendingPairInfo, PhoneInfo, decode_frame,
-    encode_frame,
+    AdbDeviceInfo, DaemonStatus, DiscoveredPeer, DisplayRect, EvdevInfo, HubEvent, IpcRequest,
+    IpcResponse, MAX_IPC_FRAME, NotifItem, PairedPeerInfo, PendingPairInfo, PhoneInfo,
+    decode_frame, encode_frame,
 };
 use twindesk_core::paired::{PairedStore, QrTicket, now_unix_ms};
 use twindesk_core::peer_manager::{ConnectedPeer, PeerManager};
@@ -1401,6 +1401,75 @@ async fn handle_ipc_client(
             }
             #[cfg(not(target_os = "linux"))]
             IpcResponse::ClipboardText(None)
+        }
+        IpcRequest::ClearClipHistory => {
+            state.clipboard.write().await.clear_history();
+            IpcResponse::Ok
+        }
+        IpcRequest::ListAdbDevices => {
+            let addr: SocketAddr = twindesk_net::adb::DEFAULT_ADB_ADDR
+                .parse()
+                .expect("valid default adb addr");
+            match twindesk_net::adb::list_devices(addr).await {
+                Ok(devs) => IpcResponse::AdbDevices(
+                    devs.into_iter()
+                        .map(|d| AdbDeviceInfo {
+                            serial: d.serial,
+                            state: d.state,
+                            model: d.model,
+                        })
+                        .collect(),
+                ),
+                Err(e) => IpcResponse::Error(e),
+            }
+        }
+        IpcRequest::AdbReverse { serial, port } => {
+            let addr: SocketAddr = twindesk_net::adb::DEFAULT_ADB_ADDR
+                .parse()
+                .expect("valid default adb addr");
+            let local_port = if port == 0 {
+                state.v1_wss_addr.port()
+            } else {
+                port
+            };
+            match twindesk_net::adb::setup_reverse(addr, &serial, local_port, local_port).await {
+                Ok(()) => IpcResponse::Ok,
+                Err(e) => IpcResponse::Error(e),
+            }
+        }
+        IpcRequest::WakeLan { mac } => {
+            let bcasts = twindesk_os::lan_broadcast_ipv4();
+            match twindesk_net::wol::send_magic_packet(&mac, &bcasts) {
+                Ok(()) => IpcResponse::Ok,
+                Err(e) => IpcResponse::Error(e),
+            }
+        }
+        IpcRequest::GetAutostart => {
+            #[cfg(target_os = "linux")]
+            {
+                IpcResponse::Autostart(twindesk_os::linux::is_autostart_enabled())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                IpcResponse::Autostart(false)
+            }
+        }
+        IpcRequest::SetAutostart { enabled } => {
+            #[cfg(target_os = "linux")]
+            {
+                let exe = env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| "twindeskd".into());
+                match twindesk_os::linux::set_autostart(enabled, &exe) {
+                    Ok(on) => IpcResponse::Autostart(on),
+                    Err(e) => IpcResponse::Error(e),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = enabled;
+                IpcResponse::Error("autostart not implemented on this OS yet".into())
+            }
         }
         IpcRequest::Notify { summary, body } => {
             #[cfg(target_os = "linux")]

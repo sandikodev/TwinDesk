@@ -254,3 +254,52 @@ pub fn list_lan_broadcast_ipv4() -> Vec<std::net::Ipv4Addr> {
     unsafe { libc::freeifaddrs(addrs) };
     out
 }
+
+/// Returns the Freedesktop XDG autostart `.desktop` path (`~/.config/autostart/twindesk.desktop`).
+pub fn autostart_desktop_path() -> Option<std::path::PathBuf> {
+    let cfg = env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(cfg.join("autostart").join("twindesk.desktop"))
+}
+
+pub fn is_autostart_enabled() -> bool {
+    autostart_desktop_path().is_some_and(|p| p.is_file())
+}
+
+/// Enables or disables XDG user-session autostart cleanly via `~/.config/autostart/twindesk.desktop`.
+pub fn set_autostart(enabled: bool, exec_cmd: &str) -> Result<bool, String> {
+    let path = autostart_desktop_path().ok_or("cannot determine XDG_CONFIG_HOME or HOME")?;
+    if !enabled {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| format!("remove autostart failed: {e}"))?;
+        }
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create autostart dir failed: {e}"))?;
+    }
+    let content = format!(
+        "[Desktop Entry]\nType=Application\nName=TwinDesk\nComment=TwinDesk v4 native zero-GC daemon\nExec={exec_cmd}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+    );
+    std::fs::write(&path, content).map_err(|e| format!("write autostart failed: {e}"))?;
+    Ok(true)
+}
+
+/// Safely opens an `https://` / `http://` URL or existing local path via `xdg-open` (detached).
+pub fn open_target_xdg(target: &str) -> Result<(), String> {
+    let allowed = target.starts_with("https://")
+        || target.starts_with("http://")
+        || std::path::Path::new(target).exists();
+    if !allowed {
+        return Err(format!("refusing to open untrusted target: {target}"));
+    }
+    std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("xdg-open failed: {e}"))?;
+    Ok(())
+}

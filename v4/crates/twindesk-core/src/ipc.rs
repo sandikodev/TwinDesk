@@ -99,6 +99,13 @@ pub struct NotifItem {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdbDeviceInfo {
+    pub serial: String,
+    pub state: String,
+    pub model: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IpcRequest {
     Ping,
     GetStatus,
@@ -161,6 +168,19 @@ pub enum IpcRequest {
         cursor_locked: bool,
     },
     ReadClipboard,
+    ClearClipHistory,
+    ListAdbDevices,
+    AdbReverse {
+        serial: String,
+        port: u16,
+    },
+    WakeLan {
+        mac: String,
+    },
+    GetAutostart,
+    SetAutostart {
+        enabled: bool,
+    },
     Notify {
         summary: String,
         body: String,
@@ -232,6 +252,8 @@ pub enum IpcResponse {
         elapsed_ms: u64,
     },
     ClipboardText(Option<String>),
+    AdbDevices(Vec<AdbDeviceInfo>),
+    Autostart(bool),
     Notified {
         id: u32,
     },

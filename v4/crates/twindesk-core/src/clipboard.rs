@@ -73,6 +73,9 @@ impl ClipboardEngine {
 
     pub fn clear_history(&mut self) {
         self.history.clear();
+        self.last_text = None;
+        self.last_png = None;
+        self.last_png_hash = None;
     }
 }
 
