@@ -22,12 +22,12 @@ We built an isolated Rust Edition 2024 workspace under `v4/` with **full v1 wire
 - `twindesk-net` — Unified QUIC v2 (`quinn` + `rustls` + `ring`, ALPN `twindesk/2`, UDP `47800`), `rcgen` X.509 SHA-256 cert pinning, streaming SHA-256 file transfer, offline-tolerant UDP discovery, and event-driven `V1LaneMux`.
 - `twindesk-core` — Single `PeerManager` (`Exclusive` = `max_peers: 1`, `Mesh` = up to `10`), strict XDG Base Directory paths (`0700`/`0600`), SHA-256 echo-loop clipboard dedupe, and `0600` `SO_PEERCRED` binary IPC (replacing localhost HTTP).
 - `twindesk-os` — Narrow OS adapter traits with pure-Rust Linux implementations: Wayland `wl_output`/`zxdg_output_v1` & `zwlr_data_control_v1`, `x11rb` RandR/`XTest`, `/dev/uinput`, `/dev/input/event*` `evdev` probe, `zbus` notifications, and XDG `ScreenCast` portal (`persist_mode = 2` restore tokens).
-- **5 Small Binaries** (`9.7 MiB` total stripped LTO):
-  - `twindeskd` (`5.2 MiB`) — Headless zero-GC core daemon (QUIC v2, LAN discovery, opt-in `/dev/uinput` KVM, `MediaSupervisor`).
+- **5 Core Native Binaries** (`10.4 MiB` total stripped LTO; `11.3 MiB` with optional dev `twindesk-bridge`):
+  - `twindeskd` (`5.6 MiB`) — Headless zero-GC core daemon (QUIC v2 + v1 TLS/WSS smartphone server, live `evdev` KVM capture + `/dev/uinput`, 2-way text+PNG clipboard, ADB, WoL, PhoneHub, `MediaSupervisor`).
+  - `twindesk-ui` (`2.0 MiB`) — 4-tab `720×460` native Wayland `xdg_shell` + `wl_shm` UI with pure-Rust ISO 18004 QR code & interactive Allow/Deny pairing banner + `zbus` `StatusNotifierItem` tray (`0 MiB` RSS when closed).
   - `twindesk-sysd` (`1.9 MiB`) — Polkit-gated `org.twindesk.System1` D-Bus helper for `/dev/uinput` FD-passing (zero `/bin/sh`).
-  - `twindesk-ui` (`1.9 MiB`) — On-demand native Wayland `xdg_shell` + `wl_shm` UI (bitmap text + interactive buttons) + `zbus` `StatusNotifierItem` tray (`0 MiB` RSS when closed).
-  - `twindesk` (`541 KiB`) — Thin binary IPC CLI.
-  - `twindesk-media` (`315 KiB`) — Sandboxed fault-isolated media worker (`PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, zero TLS/QUIC keys; `SIGKILL` crashes do not affect `twindeskd`).
+  - `twindesk` (`564 KiB`) — Thin binary IPC CLI.
+  - `twindesk-media` (`323 KiB`) — Sandboxed fault-isolated media worker (`memfd` `ShmRing`, `PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`, zero TLS/QUIC keys; `SIGKILL` crashes do not affect `twindeskd`).
 
 ## 3. Real Measured Results (Same Host: Arch Linux x86_64, SwayFX Wayland)
 
@@ -35,9 +35,9 @@ Full reproducible commands are in [`BENCHMARK.md`](./BENCHMARK.md):
 
 | Metric | TwinDesk v3.3.5 (Electron/Node) | TwinDesk v4 (Stripped LTO Rust) | Improvement |
 |---|---:|---:|---:|
-| **Installed Binary Footprint** | `329.24 MiB` | **`9.7 MiB`** (all 5 binaries) | **33.9× smaller (−97.1%)** |
+| **Installed Binary Footprint** | `329.24 MiB` | **`10.4 MiB`** (all 5 core binaries) | **31.7× smaller (−96.8%)** |
 | **Idle Daemon RSS** | `~330–450 MiB` | **`7.0 MiB`** (`7,124 kB`) | **~50–65× less RAM** |
-| **Active RSS (8 MiB QUIC transfer + clip + KVM + Wayland + evdev + media)** | `~600–850 MiB` | **`8.3–8.7 MiB`** (`VmHWM: 8.85 MiB`) | **~70–100× less RAM** |
+| **Active RSS (8 MiB QUIC transfer + clip + KVM + Wayland + evdev + media)** | `~600–850 MiB` | **`8.8 MiB`** (`9,048 kB`) | **~70–95× less RAM** |
 | **AEAD 28B `MOVE` (seal + open)** | `93,032.6 ns/pkt` | **`410.2 ns/pkt`** (`0` heap allocs) | **226.8× faster** |
 | **Linux CLI Subprocesses** | `25+` binaries | **`0`** | **Zero shell-out fragility** |
 

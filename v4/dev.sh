@@ -35,17 +35,21 @@ case "$cmd" in
   dev)
     BIN="$(pick_bin_dir)"
     ROOT="/tmp/td4-dev"
-    rm -rf "$ROOT"
-    trap 'kill "${DPID:-}" "${TPID:-}" 2>/dev/null || true; rm -rf "$ROOT"' EXIT INT TERM
-    "$BIN/twindeskd" --root "$ROOT" --bind 127.0.0.1:0 &
+    if [ "${1:-}" = "--fresh" ]; then
+      rm -rf "$ROOT"
+    else
+      rm -f "$ROOT/run/control.sock"
+    fi
+    trap 'kill "${DPID:-}" "${TPID:-}" 2>/dev/null || true' EXIT INT TERM
+    "$BIN/twindeskd" --root "$ROOT" --bind 0.0.0.0:47800 &
     DPID=$!
     wait_sock "$ROOT/run/control.sock"
     "$BIN/twindesk" --root "$ROOT" status
     "$BIN/twindesk-ui" --root "$ROOT" --tray &
     TPID=$!
-    echo "Opening native Wayland twindesk-ui (close window or press Ctrl-C to stop)..."
+    echo "Opening 4-tab native Wayland twindesk-ui with scannable QR (zero browser, zero Electron; pass --fresh to wipe pairing)..."
     "$BIN/twindesk-ui" --root "$ROOT" || true
-    "$BIN/twindesk" --root "$ROOT" shutdown || true
+    [ -S "$ROOT/run/control.sock" ] && "$BIN/twindesk" --root "$ROOT" shutdown >/dev/null 2>&1 || true
     wait "$DPID" 2>/dev/null || true
     ;;
 

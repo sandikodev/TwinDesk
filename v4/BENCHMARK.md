@@ -28,9 +28,9 @@ cargo run --release -p twindesk-proto --example bench_aead
 | Dimension | TwinDesk v3.3.5 (Installed Host) | TwinDesk v4 (`exp/v4-rust-core`) |
 |---|---|---|
 | **Idle Daemon RSS** | ~330–450 MiB (Electron 44 + V8 + GPU + `fx2` Node process) | **`7.0 MiB`** (`7,124 kB`, release LTO; `11.1–14.3 MiB` debug) |
-| **Active RSS (after 8 MiB QUIC transfer + clip + KVM + Wayland + evdev + D-Bus)** | ~600–850 MiB | **`8.3–8.7 MiB`** (`8,464–8,860 kB`, peak `VmHWM: 8.85 MiB` release LTO) |
-| **Sandboxed Media Worker RSS** | In-process Chromium/WebRTC (~150–300+ MiB) | **`2.1 MiB`** (`2,104 kB`, 1 thread, `SIGKILL`-isolated from `twindeskd`) |
-| **Installed Footprint (All Binaries)** | `329.24 MiB` (`/opt/TwinDesk`, Electron 44) | **`9.7 MiB`** total across all 5 stripped LTO binaries (**33.9× smaller / −97.1%**) |
+| **Active RSS (after 8 MiB QUIC transfer + clip + KVM + Wayland + evdev + D-Bus)** | ~600–850 MiB | **`8.8 MiB`** (`9,048 kB` release LTO) |
+| **Sandboxed Media Worker RSS** | In-process Chromium/WebRTC (~150–300+ MiB) | **`2.1 MiB`** (`2,104 kB`, 1 thread, `memfd` `ShmRing`, `SIGKILL`-isolated from `twindeskd`) |
+| **Installed Footprint (All Binaries)** | `329.24 MiB` (`/opt/TwinDesk`, Electron 44) | **`10.4 MiB`** core 5 binaries (**31.7× smaller / −96.8%**); `11.3 MiB` incl. dev `twindesk-bridge` |
 | **Desktop Core Orchestration Copies** | **6×** (`linux`/`windows`/`mac` × `1:1`/`mesh`, `47,633 LOC`) | **1×** unified `PeerManager` (`Exclusive` = `max_peers: 1`, `Mesh` = `10`) |
 | **Linux CLI Subprocess Shell-Outs** | **25+ binaries** (`pkexec` 15×, `xrandr` 13×, `gdbus`, `python3`, `pactl`, `wl-paste`, `qdbus`, 20× `notify-send --wait`) | **0** (`zbus`, `wayland-client` `wl_output`/`zwlr_data_control_v1`, `x11rb`, pure-Rust `uinput`/`evdev`, `rcgen`) |
 | **Privileged Operations** | 15× `pkexec sh -c`, `/tmp/twindesk-fix-*` `setgid input` helper, 229 MiB root Electron (`nix/fullkvm.nix`) | Single `<2 MiB` static `twindesk-sysd` (`org.twindesk.System1` Polkit FD-passing, zero `/bin/sh`) |
@@ -44,19 +44,22 @@ cargo run --release -p twindesk-proto --example bench_aead
 
 | Binary | Role | Stripped LTO Size |
 |---|---|---:|
-| `twindeskd` | Core zero-GC daemon (QUIC v2, TLS, KVM + opt-in `/dev/uinput`, LAN discovery, Wayland/X11/evdev, `MediaSupervisor`) | `5.2 MiB` |
+| `twindeskd` | Core zero-GC daemon (QUIC v2 + v1 TLS/WSS smartphone server, live `evdev` KVM capture + `/dev/uinput`, 2-way text+PNG clipboard, ADB, WoL, LAN discovery, `MediaSupervisor`) | `5.6 MiB` |
+| `twindesk-ui` | 4-tab `720×460` native Wayland `xdg_shell` + `wl_shm` UI (pure-Rust ISO 18004 QR code, interactive Allow/Deny pairing banner) + `zbus` `StatusNotifierItem` tray | `2.0 MiB` |
 | `twindesk-sysd` | Polkit-gated D-Bus helper (`org.twindesk.System1`, `/dev/uinput` FD-passing, zero `/bin/sh`) | `1.9 MiB` |
-| `twindesk-ui` | On-demand native Wayland `xdg_shell` + `wl_shm` UI (5×7 bitmap text + interactive buttons) + `zbus` `StatusNotifierItem` tray | `1.9 MiB` |
-| `twindesk` | Thin binary IPC CLI over `0600` Unix socket | `541 KiB` |
-| `twindesk-media` | Sandboxed fault-isolated media worker (`PR_SET_DUMPABLE=0`, `PR_SET_NO_NEW_PRIVS=1`) | `315 KiB` |
-| **Total (5 binaries)** | **Complete native desktop stack** | **`9.7 MiB`** (vs `329.24 MiB` v3.3.5) |
+| `twindesk` | Thin binary IPC CLI over `0600` Unix socket | `564 KiB` |
+| `twindesk-media` | Sandboxed fault-isolated media worker (`memfd` `ShmRing`, DRM/PipeWire/GStreamer probe, `PR_SET_DUMPABLE=0` + `PR_SET_NO_NEW_PRIVS=1`) | `323 KiB` |
+| `twindesk-bridge` | Optional Strangler-Fig dev bridge serving read-only v3 web UI over `0600` IPC (`53` backed methods) | `923 KiB` |
+| **Total (5 core / 6 all)** | **Complete native desktop stack** | **`10.4 MiB` / `11.3 MiB`** (vs `329.24 MiB` v3.3.5) |
 
-## 4. Phase 4 Live Host Verification (Arch Linux + SwayFX Wayland)
+## 4. Full Milestone A–D Live Host Verification (Arch Linux + SwayFX Wayland)
 
-- **Workspace Tests & Lint**: `17/17` `cargo test --workspace --release --locked` passing (including `shared/test/inputlane-vectors.json` golden vectors, `V1LaneMux` replay rejection, UDP loopback discovery, QUIC v2 4 MiB streaming SHA-256 transfer, `linux_portal` `ScreenCast` `persist_mode=2`, and `twindesk-ui` bitmap+hit-test); `0` warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
-- **Two-Node Release QUIC v2 E2E**: Mutual TLS pinned dial + `8 MiB` streaming SHA-256 file transfer completed in **`120 ms` (`66.7 MiB/s`)** + clipboard sync + KVM move/key datagrams, ending at **`8.3–8.7 MiB` `VmRSS`** (`7.0 MiB` idle).
-- **Native Wayland UI & Tray (`twindesk-ui`)**:
-  - `--once`: connected directly to SwayFX (`xdg_wm_base` + `wl_shm` via `memfd_create`), committed a live `560×340` (`761,600` B) ARGB8888 frame with crisp 5×7 bitmap text and interactive pointer/keyboard buttons (`REFRESH`, `MEDIA`, `CLOSE`) — zero Electron, zero Chromium, zero WebKitGTK.
+- **Workspace Tests & Lint**: **`31/31`** `cargo test --workspace --release --locked` passing (including `shared/test/inputlane-vectors.json` golden vectors, `V1LaneMux` replay rejection, pure-Rust TLS+WSS v1 roundtrip, `evdev` kernel decoding & `KvmEdgeTracker` emergency ungrab, `memfd` `ShmRing` zero-copy wraparound, XDG `ScreenCast` portal, pure-Rust ADB mock server, 102B WoL magic packet, ISO 18004 QR BCH constants, and 4-tab Wayland dashboard); **`0`** warnings under `cargo clippy --workspace --all-targets -- -D warnings`.
+- **Two-Node Release QUIC v2 E2E (`./dev.sh smoke`)**: Mutual TLS pinned dial + `8 MiB` streaming SHA-256 file transfer completed in **`104 ms` (`76.9 MiB/s`)** + clipboard sync + KVM move/key datagrams + media `SIGKILL` recovery, ending at **`9,048 kB` (`8.8 MiB`) `VmRSS`**.
+- **Real Smartphone & Automated Bun E2E (`./dev.sh verify-all`)**:
+  - Verified live with a real physical Android smartphone (`itel P55`) over pure-Rust TLS/WSS v1 QR pairing + persistent `0600` `paired.json` + PhoneHub.
+  - Automated Bun simulator (`scripts/sim-phone.ts`): TLS+WSS QR SAS pairing + `phone.info` + text & 2-chunk PNG clipboard (`clip.image.part`) + bidirectional Phone↔Host SHA-256 verified file transfers (`SIM-PHONE PASS`).
+  - Headless Chrome CDP UI audit (`scripts/verify-ui.ts`): **49/49 tabs**, `Favicon: 200`, live QR Canvas, **`0` HTTP >=400**, **`0` JS errors**, **`0` GAP warnings**.
+- **Native Wayland 4-Tab + QR UI & Tray (`twindesk-ui`)**:
+  - `--once`: committed a live `720×460` (`1,324,800` B) ARGB8888 Wayland frame with native scannable QR matrix, 4 interactive tabs (`HOME`, `CONNECT`, `KVM/MEDIA`, `ACTIVITY`), and interactive `ALLOW`/`DENY` pairing banner — zero Electron, zero Chromium, zero WebKitGTK.
   - `--tray --once`: registered native Freedesktop `org.kde.StatusNotifierItem` over `zbus` (`watcher_registered=true` on live Waybar/SwayFX).
-- **Process-Isolated Media Supervisor**: `twindesk media-start 60` spawned `twindesk-media` (`VmRSS: 2.1 MiB`, `hw_accel=true`), `kill -9 <media_pid>` terminated the worker, and `twindeskd` continued serving IPC/QUIC uninterrupted, reported `media: stopped`, and respawned cleanly on the next `media-start`.
-- **Pure-Rust Linux Input Probe (`twindesk evdev`) & Polyglot Codegen**: Enumerated live `/dev/input/event*` keyboards & pointers via `EVIOCGNAME`/`EVIOCGBIT`, and generated `ProtoConstants.kt` (`1011 B`), `ProtoConstants.swift` (`1203 B`), and `proto.gen.ts` (`699 B`) from `twindesk-proto`.

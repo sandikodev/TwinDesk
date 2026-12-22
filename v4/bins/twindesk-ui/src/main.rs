@@ -1,12 +1,15 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
-//! Zero-GC, on-demand native desktop UI (`twindesk-ui`):
-//! - Speaks binary `postcard` over `0600` Unix socket to `twindeskd` (zero localhost HTTP/CSRF).
-//! - Renders a crisp native Wayland `xdg_shell` + `wl_shm` (`memfd`) status dashboard with
-//!   embedded 5x7 bitmap text and interactive pointer/keyboard buttons (REFRESH, MEDIA, CLOSE).
-//! - Also provides `--tray` (native Freedesktop `org.kde.StatusNotifierItem` via `zbus`) and
-//!   `--once` for deterministic live/CI verification.
+//! Zero-GC, native Wayland desktop UI (`twindesk-ui`):
+//! - Speaks binary `postcard` over `0600` Unix socket to `twindeskd` (zero Electron, zero browser).
+//! - 4-tab 720x460 Wayland `xdg_shell` + `wl_shm` (`memfd`) desktop application:
+//!   [1 HOME] Native scannable QR code + connected phone/PC card + interactive ALLOW/DENY pairing banner
+//!   [2 CONNECT] Nearby LAN discovery (Invite) + Saved paired devices (Forget) + USB ADB devices
+//!   [3 KVM/MEDIA] Live displays, evdev count, KVM capture toggle, isolated media worker control
+//!   [4 ACTIVITY] Clipboard history (Clear) + live smartphone notifications
+//! - Also provides `--tray` (`org.kde.StatusNotifierItem` via `zbus`) and `--once` for CI verification.
 
 mod font;
+mod qr;
 #[cfg(target_os = "linux")]
 mod tray;
 
@@ -16,22 +19,38 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 use twindesk_core::ipc::{
-    DaemonStatus, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame, encode_frame,
+    AdbDeviceInfo, DaemonStatus, DiscoveredPeer, DisplayRect, IpcRequest, IpcResponse,
+    MAX_IPC_FRAME, NotifItem, PairedPeerInfo, PendingPairInfo, decode_frame, encode_frame,
 };
 use twindesk_core::xdg::AppPaths;
 
-const WIN_W: u32 = 560;
-const WIN_H: u32 = 340;
+const WIN_W: u32 = 720;
+const WIN_H: u32 = 460;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Home,
+    Connect,
+    KvmMedia,
+    Activity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum UiAction {
-    Refresh,
+    SwitchTab(Tab),
+    AllowPair,
+    DenyPair,
+    InviteFirst,
+    ForgetFirst,
+    ToggleKvm,
     ToggleMedia,
+    ClearClip,
+    Refresh,
     Close,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct ButtonRect {
+#[derive(Clone, Debug)]
+struct HitRect {
     x: u32,
     y: u32,
     w: u32,
@@ -39,39 +58,17 @@ struct ButtonRect {
     action: UiAction,
 }
 
-const BUTTONS: [ButtonRect; 3] = [
-    ButtonRect {
-        x: 18,
-        y: 288,
-        w: 150,
-        h: 34,
-        action: UiAction::Refresh,
-    },
-    ButtonRect {
-        x: 184,
-        y: 288,
-        w: 192,
-        h: 34,
-        action: UiAction::ToggleMedia,
-    },
-    ButtonRect {
-        x: 392,
-        y: 288,
-        w: 150,
-        h: 34,
-        action: UiAction::Close,
-    },
-];
-
-fn hit_test_button(px: f64, py: f64) -> Option<UiAction> {
-    if px < 0.0 || py < 0.0 {
-        return None;
-    }
-    let (ux, uy) = (px as u32, py as u32);
-    BUTTONS
-        .iter()
-        .find(|b| ux >= b.x && ux < b.x + b.w && uy >= b.y && uy < b.y + b.h)
-        .map(|b| b.action)
+#[derive(Clone, Debug)]
+struct UiSnapshot {
+    status: DaemonStatus,
+    qr_url: String,
+    pending_pair: Option<PendingPairInfo>,
+    discovered: Vec<DiscoveredPeer>,
+    paired: Vec<PairedPeerInfo>,
+    displays: Vec<DisplayRect>,
+    evdev_count: usize,
+    adb_devices: Vec<AdbDeviceInfo>,
+    notifs: Vec<NotifItem>,
 }
 
 fn send_ipc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
@@ -94,44 +91,106 @@ fn send_ipc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
     decode_frame(&body).map_err(|e| e.to_string())
 }
 
-fn fetch_status(sock: &Path) -> Result<DaemonStatus, String> {
-    match send_ipc(sock, &IpcRequest::GetStatus)? {
-        IpcResponse::Status(s) => Ok(s),
-        IpcResponse::Error(e) => Err(e),
-        other => Err(format!("unexpected IPC reply: {other:?}")),
-    }
-}
-
-fn wrap_two_lines(s: &str, max_chars: usize) -> (String, String) {
-    if s.len() <= max_chars {
-        return (s.to_string(), String::new());
-    }
-    let cut = s[..max_chars].rfind(' ').unwrap_or(max_chars);
-    let first = s[..cut].trim().to_string();
-    let rest = s[cut..].trim();
-    let second = if rest.len() > max_chars {
-        format!("{}..", &rest[..max_chars.saturating_sub(2)])
-    } else {
-        rest.to_string()
+fn fetch_snapshot(sock: &Path) -> Result<UiSnapshot, String> {
+    let status = match send_ipc(sock, &IpcRequest::GetStatus)? {
+        IpcResponse::Status(s) => s,
+        IpcResponse::Error(e) => return Err(e),
+        other => return Err(format!("unexpected GetStatus reply: {other:?}")),
     };
-    (first, second)
+    let qr_url = match send_ipc(sock, &IpcRequest::GetQrPair) {
+        Ok(IpcResponse::QrPair { url, .. }) => url,
+        _ => String::new(),
+    };
+    let pending_pair = match send_ipc(sock, &IpcRequest::GetPendingPair) {
+        Ok(IpcResponse::PendingPair(p)) => p,
+        _ => None,
+    };
+    let discovered = match send_ipc(sock, &IpcRequest::ListDiscovered) {
+        Ok(IpcResponse::Discovered(d)) => d,
+        _ => Vec::new(),
+    };
+    let paired = match send_ipc(sock, &IpcRequest::ListPaired) {
+        Ok(IpcResponse::PairedList(l)) => l,
+        _ => Vec::new(),
+    };
+    let displays = match send_ipc(sock, &IpcRequest::ListDisplays) {
+        Ok(IpcResponse::Displays(d)) => d,
+        _ => Vec::new(),
+    };
+    let evdev_count = match send_ipc(sock, &IpcRequest::ListEvdev) {
+        Ok(IpcResponse::EvdevDevices { devices, .. }) => devices.len(),
+        _ => 0,
+    };
+    let adb_devices = match send_ipc(sock, &IpcRequest::ListAdbDevices) {
+        Ok(IpcResponse::AdbDevices(devs)) => devs,
+        _ => Vec::new(),
+    };
+    let notifs = match send_ipc(sock, &IpcRequest::ListNotifs) {
+        Ok(IpcResponse::Notifs(n)) => n,
+        _ => Vec::new(),
+    };
+    Ok(UiSnapshot {
+        status,
+        qr_url,
+        pending_pair,
+        discovered,
+        paired,
+        displays,
+        evdev_count,
+        adb_devices,
+        notifs,
+    })
 }
 
-/// Renders a readable dark Catppuccin Mocha ARGB8888 dashboard directly into a byte buffer.
-fn render_status_argb(status: &DaemonStatus, hovered: Option<UiAction>, w: u32, h: u32) -> Vec<u8> {
-    // Little-endian BGRA palette (Catppuccin Mocha)
+fn clip_str(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(2)).collect();
+        out.push_str("..");
+        out
+    }
+}
+
+fn hit_test(rects: &[HitRect], px: f64, py: f64) -> Option<UiAction> {
+    if px < 0.0 || py < 0.0 {
+        return None;
+    }
+    let (ux, uy) = (px as u32, py as u32);
+    rects
+        .iter()
+        .find(|r| ux >= r.x && ux < r.x + r.w && uy >= r.y && uy < r.y + r.h)
+        .map(|r| r.action.clone())
+}
+
+/// Renders the 720x460 Catppuccin Mocha 4-tab native Wayland dashboard + hit-test rectangles.
+fn render_dashboard(
+    snap: &UiSnapshot,
+    tab: Tab,
+    hovered: Option<&UiAction>,
+    w: u32,
+    h: u32,
+) -> (Vec<u8>, Vec<HitRect>) {
+    // Little-endian BGRA Catppuccin Mocha palette
     const BG: [u8; 4] = [0x2e, 0x1e, 0x1e, 0xff];
     const HEADER: [u8; 4] = [0x3b, 0x26, 0x24, 0xff];
     const CARD: [u8; 4] = [0x44, 0x32, 0x31, 0xff];
+    const TAB_ACTIVE: [u8; 4] = [0x6e, 0x52, 0x4b, 0xff];
     const BTN: [u8; 4] = [0x5a, 0x47, 0x45, 0xff];
     const BTN_HOVER: [u8; 4] = [0x70, 0x5b, 0x58, 0xff];
     const TEXT: [u8; 4] = [0xf4, 0xd6, 0xcd, 0xff];
     const SUBTEXT: [u8; 4] = [0xc8, 0xad, 0xa6, 0xff];
     const GREEN: [u8; 4] = [0xa1, 0xe3, 0xa6, 0xff];
+    const GREEN_BG: [u8; 4] = [0x3f, 0x6b, 0x3f, 0xff];
+    const RED_BG: [u8; 4] = [0x42, 0x36, 0x8a, 0xff];
     const BLUE: [u8; 4] = [0xfa, 0xb4, 0x89, 0xff];
     const PEACH: [u8; 4] = [0x87, 0xb3, 0xfa, 0xff];
+    const WHITE: [u8; 4] = [0xff, 0xff, 0xff, 0xff];
+    const BLACK: [u8; 4] = [0x11, 0x11, 0x11, 0xff];
 
     let mut buf = vec![0u8; (w * h * 4) as usize];
+    let mut hits = Vec::new();
+
     let fill_rect = |b: &mut [u8], x0: u32, y0: u32, rw: u32, rh: u32, bgra: [u8; 4]| {
         let x1 = (x0 + rw).min(w);
         let y1 = (y0 + rh).min(h);
@@ -143,86 +202,495 @@ fn render_status_argb(status: &DaemonStatus, hovered: Option<UiAction>, w: u32, 
         }
     };
 
+    let draw_btn = |b: &mut [u8],
+                    hs: &mut Vec<HitRect>,
+                    x: u32,
+                    y: u32,
+                    bw: u32,
+                    bh: u32,
+                    label: &str,
+                    base_col: [u8; 4],
+                    act: UiAction| {
+        let col = if hovered == Some(&act) {
+            BTN_HOVER
+        } else {
+            base_col
+        };
+        fill_rect(b, x, y, bw, bh, col);
+        let lw = (label.len() as u32) * 12;
+        let tx = x + bw.saturating_sub(lw) / 2;
+        let ty = y + bh.saturating_sub(14) / 2;
+        font::draw_text(b, w, h, tx, ty, 2, label, TEXT);
+        hs.push(HitRect {
+            x,
+            y,
+            w: bw,
+            h: bh,
+            action: act,
+        });
+    };
+
     fill_rect(&mut buf, 0, 0, w, h, BG);
     fill_rect(&mut buf, 0, 0, w, 46, HEADER);
 
-    let pill = if status.peer_count > 0 { GREEN } else { BLUE };
+    let st = &snap.status;
+    let pill = if st.peer_count > 0 { GREEN } else { BLUE };
     fill_rect(&mut buf, 18, 15, 16, 16, pill);
-    let hdr = format!("TWINDESK V{} - {}", status.version, status.device_name);
+    let hdr = clip_str(&format!("TWINDESK V{} - {}", st.version, st.device_name), 52);
     font::draw_text(&mut buf, w, h, 44, 16, 2, &hdr, TEXT);
 
-    // Card 1: Identity & QUIC
-    fill_rect(&mut buf, 18, 60, w - 36, 62, CARD);
-    let fp_short = &status.fingerprint[..status.fingerprint.len().min(16)];
-    let l1 = format!("QUIC: {}  MODE: {:?}", status.listen_addr, status.mode);
-    let l2 = format!("FP: {}..  KVM: {:?}", fp_short, status.kvm_phase);
-    font::draw_text(&mut buf, w, h, 30, 72, 2, &l1, TEXT);
-    font::draw_text(&mut buf, w, h, 30, 96, 2, &l2, SUBTEXT);
-
-    // Card 2: Peers, KVM & Media
-    fill_rect(&mut buf, 18, 134, w - 36, 62, CARD);
-    let l3 = format!(
-        "PEERS: {}  RX FILES: {}  KVM: {}M/{}K",
-        status.peer_count, status.received_files, status.rx_kvm_moves, status.rx_kvm_keys
-    );
-    let media_txt = if status.media_running {
-        format!("MEDIA: RUNNING (PID {})", status.media_pid.unwrap_or(0))
-    } else {
-        "MEDIA: STOPPED (ISOLATED WORKER)".into()
-    };
-    font::draw_text(&mut buf, w, h, 30, 146, 2, &l3, TEXT);
-    font::draw_text(
-        &mut buf,
-        w,
-        h,
-        30,
-        170,
-        2,
-        &media_txt,
-        if status.media_running { GREEN } else { PEACH },
-    );
-
-    // Card 3: Native Stack (wrapped cleanly within card padding)
-    fill_rect(&mut buf, 18, 208, w - 36, 68, CARD);
-    let (s1, s2) = wrap_two_lines(&status.stack_summary, 40);
-    font::draw_text(&mut buf, w, h, 30, 220, 2, &s1, SUBTEXT);
-    if !s2.is_empty() {
-        font::draw_text(&mut buf, w, h, 30, 244, 2, &s2, SUBTEXT);
+    // Top 4-tab bar
+    let tabs = [
+        (Tab::Home, "1 HOME"),
+        (Tab::Connect, "2 CONNECT"),
+        (Tab::KvmMedia, "3 KVM/MEDIA"),
+        (Tab::Activity, "4 ACTIVITY"),
+    ];
+    let tab_w = (w - 36 - 30) / 4;
+    for (i, (t, label)) in tabs.iter().enumerate() {
+        let tx = 18 + (i as u32) * (tab_w + 10);
+        let col = if *t == tab { TAB_ACTIVE } else { CARD };
+        draw_btn(
+            &mut buf,
+            &mut hits,
+            tx,
+            56,
+            tab_w,
+            30,
+            label,
+            col,
+            UiAction::SwitchTab(*t),
+        );
     }
 
-    // Bottom interactive buttons (horizontally centered labels)
-    for btn in BUTTONS {
-        let color = if hovered == Some(btn.action) {
-            BTN_HOVER
-        } else {
-            BTN
-        };
-        fill_rect(&mut buf, btn.x, btn.y, btn.w, btn.h, color);
-        let label = match btn.action {
-            UiAction::Refresh => "REFRESH [R]",
-            UiAction::ToggleMedia => {
-                if status.media_running {
-                    "STOP MEDIA [M]"
+    match tab {
+        Tab::Home => {
+            // Left status panel
+            fill_rect(&mut buf, 18, 98, 434, 150, CARD);
+            let lan = if st.lan_addrs.is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                st.lan_addrs[0].clone()
+            };
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                110,
+                2,
+                &clip_str(&format!("LAN: {lan}  WSS: {}", st.v1_wss_addr), 33),
+                TEXT,
+            );
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                134,
+                2,
+                &clip_str(&format!("QUIC: {}  MODE: {:?}", st.listen_addr, st.mode), 33),
+                SUBTEXT,
+            );
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                158,
+                2,
+                &format!(
+                    "PEERS: {}  RX FILES: {}  KVM: {}M/{}K",
+                    st.peer_count, st.received_files, st.rx_kvm_moves, st.rx_kvm_keys
+                ),
+                TEXT,
+            );
+            if let Some(ref ph) = st.phone {
+                let bat = ph.battery.map_or_else(|| "?".into(), |b| format!("{b}%"));
+                let p_line = clip_str(
+                    &format!(
+                        "PHONE: {} ({}) BAT {}{}",
+                        ph.name,
+                        if ph.connected { "ON" } else { "OFF" },
+                        bat,
+                        if ph.charging { "+" } else { "" }
+                    ),
+                    33,
+                );
+                font::draw_text(
+                    &mut buf,
+                    w,
+                    h,
+                    30,
+                    182,
+                    2,
+                    &p_line,
+                    if ph.connected { GREEN } else { PEACH },
+                );
+            } else {
+                font::draw_text(
+                    &mut buf,
+                    w,
+                    h,
+                    30,
+                    182,
+                    2,
+                    "PHONE: SCAN QR ON RIGHT TO PAIR",
+                    PEACH,
+                );
+            }
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                210,
+                2,
+                &clip_str(&st.stack_summary, 33),
+                SUBTEXT,
+            );
+
+            // Right QR code card (native Wayland pixel matrix!)
+            fill_rect(&mut buf, 464, 98, 238, 244, CARD);
+            font::draw_text(&mut buf, w, h, 492, 108, 2, "SCAN WITH PHONE", TEXT);
+            if let Some(mat) = qr::encode_text(&snap.qr_url) {
+                let quiet = 3usize;
+                let total_mods = mat.size + quiet * 2;
+                let scale = (200 / total_mods).max(2);
+                let box_px = (total_mods * scale) as u32;
+                let qx = 464 + (238u32.saturating_sub(box_px)) / 2;
+                let qy = 132 + (200u32.saturating_sub(box_px)) / 2;
+                fill_rect(&mut buf, qx, qy, box_px, box_px, WHITE);
+                for my in 0..mat.size {
+                    for mx in 0..mat.size {
+                        if mat.get(mx, my) {
+                            fill_rect(
+                                &mut buf,
+                                qx + ((mx + quiet) * scale) as u32,
+                                qy + ((my + quiet) * scale) as u32,
+                                scale as u32,
+                                scale as u32,
+                                BLACK,
+                            );
+                        }
+                    }
+                }
+            } else {
+                font::draw_text(&mut buf, w, h, 494, 210, 2, "NO LAN IP READY", PEACH);
+            }
+
+            // Bottom-left: Interactive incoming pairing banner OR quick guide
+            fill_rect(&mut buf, 18, 260, 434, 82, CARD);
+            if let Some(ref req) = snap.pending_pair {
+                font::draw_text(
+                    &mut buf,
+                    w,
+                    h,
+                    30,
+                    270,
+                    2,
+                    &clip_str(&format!("PAIR: {} ({}) CODE {}", req.name, req.os, req.code), 33),
+                    GREEN,
+                );
+                draw_btn(
+                    &mut buf,
+                    &mut hits,
+                    30,
+                    298,
+                    180,
+                    34,
+                    "ALLOW [A]",
+                    GREEN_BG,
+                    UiAction::AllowPair,
+                );
+                draw_btn(
+                    &mut buf,
+                    &mut hits,
+                    226,
+                    298,
+                    180,
+                    34,
+                    "DENY [D]",
+                    RED_BG,
+                    UiAction::DenyPair,
+                );
+            } else {
+                font::draw_text(&mut buf, w, h, 30, 274, 2, "PURE RUST ZERO-GC DESKTOP", BLUE);
+                font::draw_text(
+                    &mut buf,
+                    w,
+                    h,
+                    30,
+                    300,
+                    2,
+                    "KEYS: 1-4 TABS  R REFRESH  M MEDIA",
+                    SUBTEXT,
+                );
+            }
+        }
+        Tab::Connect => {
+            fill_rect(&mut buf, 18, 98, w - 36, 118, CARD);
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                108,
+                2,
+                &format!("NEARBY LAN DEVICES ({})", snap.discovered.len()),
+                BLUE,
+            );
+            if snap.discovered.is_empty() {
+                font::draw_text(&mut buf, w, h, 30, 140, 2, "NO NEARBY LAN PEERS YET", SUBTEXT);
+            } else {
+                for (i, d) in snap.discovered.iter().take(3).enumerate() {
+                    let line = clip_str(&format!("{} ({}) @ {}", d.name, d.os, d.addr), 42);
+                    font::draw_text(&mut buf, w, h, 30, 134 + (i as u32) * 24, 2, &line, TEXT);
+                }
+                draw_btn(
+                    &mut buf,
+                    &mut hits,
+                    556,
+                    106,
+                    136,
+                    30,
+                    "INVITE #1",
+                    BTN,
+                    UiAction::InviteFirst,
+                );
+            }
+
+            fill_rect(&mut buf, 18, 228, w - 36, 114, CARD);
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                238,
+                2,
+                &format!(
+                    "SAVED PAIRED ({})   USB ADB ({})",
+                    snap.paired.len(),
+                    snap.adb_devices.len()
+                ),
+                GREEN,
+            );
+            if snap.paired.is_empty() {
+                font::draw_text(&mut buf, w, h, 30, 270, 2, "NO PAIRED DEVICES SAVED", SUBTEXT);
+            } else {
+                for (i, p) in snap.paired.iter().take(3).enumerate() {
+                    let line = clip_str(&format!("{} ({}) {}", p.name, p.os, p.last_addr), 42);
+                    font::draw_text(&mut buf, w, h, 30, 264 + (i as u32) * 24, 2, &line, TEXT);
+                }
+                draw_btn(
+                    &mut buf,
+                    &mut hits,
+                    556,
+                    236,
+                    136,
+                    30,
+                    "FORGET #1",
+                    RED_BG,
+                    UiAction::ForgetFirst,
+                );
+            }
+        }
+        Tab::KvmMedia => {
+            fill_rect(&mut buf, 18, 98, w - 36, 124, CARD);
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                110,
+                2,
+                &format!(
+                    "KVM PHASE: {:?}   CAPTURE: {}",
+                    st.kvm_phase,
+                    if st.kvm_capture_enabled { "ON" } else { "OFF" }
+                ),
+                if st.kvm_capture_enabled { GREEN } else { PEACH },
+            );
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                136,
+                2,
+                &format!(
+                    "EVDEV DEVICES: {}   RX: {} MOVES / {} KEYS",
+                    snap.evdev_count, st.rx_kvm_moves, st.rx_kvm_keys
+                ),
+                TEXT,
+            );
+            let disp_summary = if snap.displays.is_empty() {
+                "DISPLAYS: NONE DETECTED".to_string()
+            } else {
+                snap.displays
+                    .iter()
+                    .take(2)
+                    .map(|d| format!("{} {}X{}", d.name, d.width, d.height))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            };
+            font::draw_text(&mut buf, w, h, 30, 162, 2, &clip_str(&disp_summary, 52), SUBTEXT);
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                188,
+                2,
+                "EMERGENCY UNGRAB: CTRL+ALT+META+ESC",
+                BLUE,
+            );
+
+            fill_rect(&mut buf, 18, 234, w - 36, 108, CARD);
+            let media_txt = if st.media_running {
+                format!("ISOLATED MEDIA WORKER: RUNNING (PID {})", st.media_pid.unwrap_or(0))
+            } else {
+                "ISOLATED MEDIA WORKER: STOPPED (MEMFD SHMRING READY)".into()
+            };
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                250,
+                2,
+                &clip_str(&media_txt, 52),
+                if st.media_running { GREEN } else { PEACH },
+            );
+            draw_btn(
+                &mut buf,
+                &mut hits,
+                30,
+                288,
+                260,
+                36,
+                if st.kvm_capture_enabled {
+                    "STOP KVM CAPTURE [K]"
                 } else {
-                    "START MEDIA [M]"
+                    "START KVM CAPTURE [K]"
+                },
+                BTN,
+                UiAction::ToggleKvm,
+            );
+            draw_btn(
+                &mut buf,
+                &mut hits,
+                310,
+                288,
+                260,
+                36,
+                if st.media_running {
+                    "STOP MEDIA WORKER [M]"
+                } else {
+                    "START MEDIA WORKER [M]"
+                },
+                BTN,
+                UiAction::ToggleMedia,
+            );
+        }
+        Tab::Activity => {
+            fill_rect(&mut buf, 18, 98, w - 36, 118, CARD);
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                108,
+                2,
+                &format!("CLIPBOARD HISTORY ({})", st.clip_history.len()),
+                BLUE,
+            );
+            draw_btn(
+                &mut buf,
+                &mut hits,
+                556,
+                106,
+                136,
+                28,
+                "CLEAR [C]",
+                BTN,
+                UiAction::ClearClip,
+            );
+            if st.clip_history.is_empty() {
+                font::draw_text(&mut buf, w, h, 30, 142, 2, "CLIPBOARD HISTORY EMPTY", SUBTEXT);
+            } else {
+                for (i, item) in st.clip_history.iter().take(3).enumerate() {
+                    font::draw_text(
+                        &mut buf,
+                        w,
+                        h,
+                        30,
+                        138 + (i as u32) * 24,
+                        2,
+                        &clip_str(item, 52),
+                        TEXT,
+                    );
                 }
             }
-            UiAction::Close => "CLOSE [Q]",
-        };
-        let label_w = (label.len() as u32) * 12;
-        let tx = btn.x + btn.w.saturating_sub(label_w) / 2;
-        font::draw_text(&mut buf, w, h, tx, btn.y + 10, 2, label, TEXT);
+
+            fill_rect(&mut buf, 18, 228, w - 36, 114, CARD);
+            font::draw_text(
+                &mut buf,
+                w,
+                h,
+                30,
+                238,
+                2,
+                &format!("PHONE NOTIFICATIONS ({})", snap.notifs.len()),
+                GREEN,
+            );
+            if snap.notifs.is_empty() {
+                font::draw_text(&mut buf, w, h, 30, 272, 2, "NO PHONE NOTIFICATIONS YET", SUBTEXT);
+            } else {
+                for (i, n) in snap.notifs.iter().take(3).enumerate() {
+                    let line = clip_str(&format!("[{}] {}: {}", n.app_name, n.title, n.body), 52);
+                    font::draw_text(&mut buf, w, h, 30, 266 + (i as u32) * 24, 2, &line, TEXT);
+                }
+            }
+        }
     }
 
-    buf
+    // Bottom persistent action bar
+    draw_btn(&mut buf, &mut hits, 18, 404, 160, 38, "REFRESH [R]", BTN, UiAction::Refresh);
+    draw_btn(
+        &mut buf,
+        &mut hits,
+        192,
+        404,
+        168,
+        38,
+        if st.media_running { "STOP MEDIA" } else { "START MEDIA" },
+        BTN,
+        UiAction::ToggleMedia,
+    );
+    draw_btn(
+        &mut buf,
+        &mut hits,
+        374,
+        404,
+        160,
+        38,
+        if st.kvm_capture_enabled { "KVM: ON [K]" } else { "KVM: OFF [K]" },
+        BTN,
+        UiAction::ToggleKvm,
+    );
+    draw_btn(&mut buf, &mut hits, 548, 404, 154, 38, "CLOSE [Q]", BTN, UiAction::Close);
+
+    (buf, hits)
 }
 
 #[cfg(target_os = "linux")]
 mod wayland_window {
     use std::fs::File;
     use std::io::Write;
-    use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
     use std::path::Path;
+    use std::time::Instant;
 
     use wayland_client::protocol::{
         wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
@@ -231,12 +699,23 @@ mod wayland_window {
     use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, delegate_noop};
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
 
-    use super::{DaemonStatus, IpcRequest, UiAction, WIN_H, WIN_W, fetch_status, hit_test_button, render_status_argb, send_ipc};
+    use super::{
+        HitRect, IpcRequest, Tab, UiAction, UiSnapshot, WIN_H, WIN_W, fetch_snapshot, hit_test,
+        render_dashboard, send_ipc,
+    };
 
     const BTN_LEFT: u32 = 0x110;
     const KEY_ESC: u32 = 1;
+    const KEY_1: u32 = 2;
+    const KEY_2: u32 = 3;
+    const KEY_3: u32 = 4;
+    const KEY_4: u32 = 5;
     const KEY_Q: u32 = 16;
     const KEY_R: u32 = 19;
+    const KEY_A: u32 = 30;
+    const KEY_D: u32 = 32;
+    const KEY_K: u32 = 37;
+    const KEY_C: u32 = 46;
     const KEY_M: u32 = 50;
 
     struct UiState {
@@ -250,6 +729,7 @@ mod wayland_window {
         closed: bool,
         cursor_x: f64,
         cursor_y: f64,
+        hits: Vec<HitRect>,
         hovered: Option<UiAction>,
         pending_action: Option<UiAction>,
         needs_redraw: bool,
@@ -271,7 +751,9 @@ mod wayland_window {
             } = event
             {
                 match interface.as_str() {
-                    "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(5), qh, ())),
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(5), qh, ()));
+                    }
                     "wl_shm" => state.shm = Some(reg.bind(name, 1, qh, ())),
                     "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(3), qh, ())),
                     "wl_seat" => state.seat = Some(reg.bind(name, version.min(5), qh, ())),
@@ -321,7 +803,7 @@ mod wayland_window {
                 } => {
                     state.cursor_x = surface_x;
                     state.cursor_y = surface_y;
-                    let next = hit_test_button(surface_x, surface_y);
+                    let next = hit_test(&state.hits, surface_x, surface_y);
                     if next != state.hovered {
                         state.hovered = next;
                         state.needs_redraw = true;
@@ -338,7 +820,7 @@ mod wayland_window {
                     state: WEnum::Value(wl_pointer::ButtonState::Pressed),
                     ..
                 } if button == BTN_LEFT => {
-                    if let Some(act) = hit_test_button(state.cursor_x, state.cursor_y) {
+                    if let Some(act) = hit_test(&state.hits, state.cursor_x, state.cursor_y) {
                         state.pending_action = Some(act);
                     }
                 }
@@ -364,8 +846,16 @@ mod wayland_window {
             {
                 match key {
                     KEY_ESC | KEY_Q => state.pending_action = Some(UiAction::Close),
+                    KEY_1 => state.pending_action = Some(UiAction::SwitchTab(Tab::Home)),
+                    KEY_2 => state.pending_action = Some(UiAction::SwitchTab(Tab::Connect)),
+                    KEY_3 => state.pending_action = Some(UiAction::SwitchTab(Tab::KvmMedia)),
+                    KEY_4 => state.pending_action = Some(UiAction::SwitchTab(Tab::Activity)),
                     KEY_R => state.pending_action = Some(UiAction::Refresh),
                     KEY_M => state.pending_action = Some(UiAction::ToggleMedia),
+                    KEY_K => state.pending_action = Some(UiAction::ToggleKvm),
+                    KEY_A => state.pending_action = Some(UiAction::AllowPair),
+                    KEY_D => state.pending_action = Some(UiAction::DenyPair),
+                    KEY_C => state.pending_action = Some(UiAction::ClearClip),
                     _ => {}
                 }
             }
@@ -463,7 +953,7 @@ mod wayland_window {
 
     pub fn open_native_window(
         sock: &Path,
-        mut status: DaemonStatus,
+        mut snap: UiSnapshot,
         auto_close_after_configure: bool,
     ) -> Result<usize, String> {
         let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {e}"))?;
@@ -482,6 +972,7 @@ mod wayland_window {
             closed: false,
             cursor_x: 0.0,
             cursor_y: 0.0,
+            hits: Vec::new(),
             hovered: None,
             pending_action: None,
             needs_redraw: false,
@@ -496,7 +987,10 @@ mod wayland_window {
             return Err("Wayland compositor missing xdg_wm_base or wl_shm".into());
         };
 
-        let title = format!("TwinDesk v{} — {}", status.version, status.device_name);
+        let title = format!(
+            "TwinDesk v{} — {}",
+            snap.status.version, snap.status.device_name
+        );
         let surf = comp.create_surface(&qh, ());
         let xdg_surf = wm.get_xdg_surface(&surf, &qh, ());
         let toplevel = xdg_surf.get_toplevel(&qh, ());
@@ -510,7 +1004,9 @@ mod wayland_window {
                 .map_err(|e| e.to_string())?;
         }
 
-        let pixels = render_status_argb(&status, state.hovered, WIN_W, WIN_H);
+        let mut tab = Tab::Home;
+        let (pixels, hits) = render_dashboard(&snap, tab, state.hovered.as_ref(), WIN_W, WIN_H);
+        state.hits = hits;
         let frame_bytes = pixels.len();
         let mut _active_buf = Some(commit_frame(&shm, &surf, &qh, &pixels)?);
         queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
@@ -519,10 +1015,32 @@ mod wayland_window {
             return Ok(frame_bytes);
         }
 
+        let mut last_poll = Instant::now();
         while !state.closed {
-            queue
-                .blocking_dispatch(&mut state)
-                .map_err(|e| e.to_string())?;
+            let _ = queue.flush();
+            if let Some(guard) = queue.prepare_read() {
+                let mut pfd = libc::pollfd {
+                    fd: guard.connection_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: Polling valid Wayland socket fd for up to 500ms so incoming pairing alerts auto-refresh.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 500) };
+                if rc > 0 {
+                    let _ = guard.read();
+                } else {
+                    drop(guard);
+                }
+            }
+            let _ = queue.dispatch_pending(&mut state);
+
+            if last_poll.elapsed().as_millis() >= 1000 {
+                last_poll = Instant::now();
+                if let Ok(next) = fetch_snapshot(sock) {
+                    snap = next;
+                    state.needs_redraw = true;
+                }
+            }
 
             if let Some(action) = state.pending_action.take() {
                 match action {
@@ -530,21 +1048,85 @@ mod wayland_window {
                         state.closed = true;
                         break;
                     }
+                    UiAction::SwitchTab(t) => {
+                        tab = t;
+                        state.needs_redraw = true;
+                    }
                     UiAction::Refresh => {
-                        if let Ok(next) = fetch_status(sock) {
-                            status = next;
+                        if let Ok(next) = fetch_snapshot(sock) {
+                            snap = next;
+                            state.needs_redraw = true;
+                        }
+                    }
+                    UiAction::AllowPair => {
+                        let _ = send_ipc(sock, &IpcRequest::RespondPair { allow: true });
+                        if let Ok(next) = fetch_snapshot(sock) {
+                            snap = next;
+                            state.needs_redraw = true;
+                        }
+                    }
+                    UiAction::DenyPair => {
+                        let _ = send_ipc(sock, &IpcRequest::RespondPair { allow: false });
+                        if let Ok(next) = fetch_snapshot(sock) {
+                            snap = next;
+                            state.needs_redraw = true;
+                        }
+                    }
+                    UiAction::InviteFirst => {
+                        if let Some(first) = snap.discovered.first() {
+                            let _ = send_ipc(
+                                sock,
+                                &IpcRequest::InvitePeer {
+                                    device_id: first.device_id.clone(),
+                                },
+                            );
+                        }
+                    }
+                    UiAction::ForgetFirst => {
+                        if let Some(first) = snap.paired.first() {
+                            let _ = send_ipc(
+                                sock,
+                                &IpcRequest::ForgetPaired {
+                                    id: first.id.clone(),
+                                },
+                            );
+                            if let Ok(next) = fetch_snapshot(sock) {
+                                snap = next;
+                                state.needs_redraw = true;
+                            }
+                        }
+                    }
+                    UiAction::ToggleKvm => {
+                        let _ = send_ipc(
+                            sock,
+                            &IpcRequest::SetKvmConfig {
+                                enabled: !snap.status.kvm_capture_enabled,
+                                edge: "right".into(),
+                                resistance_px: 16,
+                                cursor_locked: false,
+                            },
+                        );
+                        if let Ok(next) = fetch_snapshot(sock) {
+                            snap = next;
                             state.needs_redraw = true;
                         }
                     }
                     UiAction::ToggleMedia => {
-                        let req = if status.media_running {
+                        let req = if snap.status.media_running {
                             IpcRequest::StopMedia
                         } else {
                             IpcRequest::StartMedia { target_fps: 60 }
                         };
                         let _ = send_ipc(sock, &req);
-                        if let Ok(next) = fetch_status(sock) {
-                            status = next;
+                        if let Ok(next) = fetch_snapshot(sock) {
+                            snap = next;
+                            state.needs_redraw = true;
+                        }
+                    }
+                    UiAction::ClearClip => {
+                        let _ = send_ipc(sock, &IpcRequest::ClearClipHistory);
+                        if let Ok(next) = fetch_snapshot(sock) {
+                            snap = next;
                             state.needs_redraw = true;
                         }
                     }
@@ -553,7 +1135,9 @@ mod wayland_window {
 
             if state.needs_redraw {
                 state.needs_redraw = false;
-                let pixels = render_status_argb(&status, state.hovered, WIN_W, WIN_H);
+                let (pixels, hits) =
+                    render_dashboard(&snap, tab, state.hovered.as_ref(), WIN_W, WIN_H);
+                state.hits = hits;
                 _active_buf = Some(commit_frame(&shm, &surf, &qh, &pixels)?);
                 let _ = queue.flush();
             }
@@ -583,14 +1167,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => AppPaths::resolve(),
     };
     let sock = paths.control_socket();
-    let status = fetch_status(&sock)?;
+    let snap = fetch_snapshot(&sock)?;
 
     #[cfg(target_os = "linux")]
     if tray_mode {
-        let title = format!("TwinDesk v{}", status.version);
+        let title = format!("TwinDesk v{}", snap.status.version);
         let tip = format!(
             "{} — {} peer(s), QUIC {}",
-            status.device_name, status.peer_count, status.listen_addr
+            snap.status.device_name, snap.status.peer_count, snap.status.listen_addr
         );
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -601,18 +1185,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(target_os = "linux")]
     {
-        let peer_count = status.peer_count;
-        let bytes = wayland_window::open_native_window(&sock, status, once)?;
+        let peer_count = snap.status.peer_count;
+        let bytes = wayland_window::open_native_window(&sock, snap, once)?;
         if once {
             println!(
-                "twindesk-ui native Wayland frame committed ({WIN_W}x{WIN_H}, {bytes} bytes shm, text+buttons, peer_count={peer_count})"
+                "twindesk-ui native Wayland frame committed ({WIN_W}x{WIN_H}, {bytes} bytes shm, 4-tab+QR, peer_count={peer_count})"
             );
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (once, tray_mode, sock);
-        println!("TwinDesk v{} ({})", status.version, status.device_name);
+        println!(
+            "TwinDesk v{} ({})",
+            snap.status.version, snap.status.device_name
+        );
     }
     Ok(())
 }
@@ -624,46 +1211,65 @@ mod tests {
     use twindesk_core::ipc::KvmPhase;
 
     #[test]
-    fn bitmap_dashboard_and_button_hit_testing() {
-        let st = DaemonStatus {
-            version: "4.0.0-alpha.1".into(),
-            device_id: "dev1".into(),
-            device_name: "enigma".into(),
-            fingerprint: "0123456789abcdef0123456789abcdef".into(),
-            listen_addr: "127.0.0.1:47800".into(),
-            v1_wss_addr: "0.0.0.0:47800".into(),
-            lan_addrs: vec!["203.0.113.5".into()],
-            discovery_ok: true,
-            discovery_error: String::new(),
-            mode: SessionMode::Exclusive,
-            kvm_phase: KvmPhase::Home,
-            kvm_capture_enabled: false,
-            peer_count: 1,
-            phone: None,
-            hub_state_json: None,
-            last_clip_preview: None,
-            clip_history: vec![],
-            received_files: 2,
-            rx_kvm_moves: 10,
-            rx_kvm_keys: 4,
-            media_running: true,
-            media_pid: Some(4242),
-            stack_summary: "linux/Wayland desktop=sway:wlroots:swayfx".into(),
+    fn multitab_dashboard_renders_qr_and_pairing_buttons() {
+        let snap = UiSnapshot {
+            status: DaemonStatus {
+                version: "4.0.0-alpha.1".into(),
+                device_id: "dev1".into(),
+                device_name: "enigma".into(),
+                fingerprint: "0123456789abcdef0123456789abcdef".into(),
+                listen_addr: "127.0.0.1:47800".into(),
+                v1_wss_addr: "0.0.0.0:47800".into(),
+                lan_addrs: vec!["203.0.113.5".into()],
+                discovery_ok: true,
+                discovery_error: String::new(),
+                mode: SessionMode::Exclusive,
+                kvm_phase: KvmPhase::Home,
+                kvm_capture_enabled: false,
+                peer_count: 1,
+                phone: None,
+                hub_state_json: None,
+                last_clip_preview: None,
+                clip_history: vec!["hello world".into()],
+                received_files: 2,
+                rx_kvm_moves: 10,
+                rx_kvm_keys: 4,
+                media_running: true,
+                media_pid: Some(4242),
+                stack_summary: "linux/Wayland desktop=sway:wlroots:swayfx".into(),
+            },
+            qr_url: "twindesk://pair?id=dev1&n=enigma&a=203.0.113.5&p=47800&k=0123456789abcdef"
+                .into(),
+            pending_pair: Some(PendingPairInfo {
+                id: "ph1".into(),
+                name: "Pixel 9".into(),
+                os: "android".into(),
+                code: "615146".into(),
+                is_qr: true,
+                client_confirmed: true,
+                host_allowed: false,
+            }),
+            discovered: vec![],
+            paired: vec![],
+            displays: vec![],
+            evdev_count: 3,
+            adb_devices: vec![],
+            notifs: vec![],
         };
-        let frame = render_status_argb(&st, Some(UiAction::Refresh), WIN_W, WIN_H);
+        let (frame, hits) =
+            render_dashboard(&snap, Tab::Home, Some(&UiAction::Refresh), WIN_W, WIN_H);
         assert_eq!(frame.len(), (WIN_W * WIN_H * 4) as usize);
-        // Verify crisp foreground text pixels were painted (TEXT = [0xf4, 0xd6, 0xcd, 0xff])
-        let text_pixels = frame
+        // Verify white QR quiet-zone pixels and interactive ALLOW/DENY hit boxes exist.
+        let white_px = frame
             .as_chunks::<4>()
             .0
             .iter()
-            .filter(|px| **px == [0xf4, 0xd6, 0xcd, 0xff])
+            .filter(|px| **px == [0xff, 0xff, 0xff, 0xff])
             .count();
-        assert!(text_pixels > 500, "expected rendered bitmap text pixels");
-
-        assert_eq!(hit_test_button(30.0, 300.0), Some(UiAction::Refresh));
-        assert_eq!(hit_test_button(220.0, 300.0), Some(UiAction::ToggleMedia));
-        assert_eq!(hit_test_button(420.0, 300.0), Some(UiAction::Close));
-        assert_eq!(hit_test_button(5.0, 5.0), None);
+        assert!(white_px > 5000, "expected native QR matrix pixels");
+        assert_eq!(hit_test(&hits, 80.0, 310.0), Some(UiAction::AllowPair));
+        assert_eq!(hit_test(&hits, 280.0, 310.0), Some(UiAction::DenyPair));
+        assert_eq!(hit_test(&hits, 80.0, 420.0), Some(UiAction::Refresh));
+        assert_eq!(hit_test(&hits, 600.0, 420.0), Some(UiAction::Close));
     }
 }

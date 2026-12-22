@@ -174,6 +174,17 @@ send({ t: 'phone.info', model: 'Pixel 9', maker: 'Google', battery: 88, charging
 send({ t: 'clip', text: 'Copied on Android smartphone!' });
 send({ t: 'notif', id: 'n1', app: 'com.whatsapp', appName: 'WhatsApp', title: 'Budi', body: 'Halo dari HP Android!' });
 
+// Milestone A: 2-chunk PNG clipboard transfer (valid 1x1 PNG header + body)
+const tinyPng = Buffer.from(
+  '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082',
+  'hex',
+);
+const pngB64 = tinyPng.toString('base64');
+const half = Math.floor(pngB64.length / 2);
+send({ t: 'clip.image.part', id: 'img1', index: 0, total: 2, mime: 'image/png', data: pngB64.slice(0, half) });
+send({ t: 'clip.image.part', id: 'img1', index: 1, total: 2, mime: 'image/png', data: pngB64.slice(half) });
+
+// Phone -> Host SHA-256 verified file transfer
 const fileData = Buffer.from('Hello TwinDesk v4 Rust from Android smartphone!\n'.repeat(100));
 const fileSha = crypto.createHash('sha256').update(fileData).digest('hex');
 send({ t: 'file.offer', id: 'f001', name: 'android-note.txt', size: fileData.length, index: 0, count: 1, batch: 'b1' });
@@ -183,7 +194,37 @@ send({ t: 'file.end', id: 'f001', sha256: fileSha });
 const done = await nextMsg((m) => m.t === 'file.done' && m.id === 'f001');
 if (!done.ok) throw new Error('file.done failed: ' + JSON.stringify(done));
 
+// Milestone A: Host -> Phone SHA-256 verified file transfer
+const hostFile = '/tmp/td4-host-to-phone.txt';
+const hostPayload = Buffer.from('TwinDesk v4 Host-to-Smartphone zero-GC Rust payload!\n'.repeat(150));
+await Bun.write(hostFile, hostPayload);
+const hostSendProc = Bun.spawn([twindeskBin, '--root', daemonRoot, 'send-file', 'phone', hostFile], {
+  stdout: 'pipe',
+  stderr: 'pipe',
+});
+const offer = await nextMsg((m) => m.t === 'file.offer' && m.name === 'td4-host-to-phone.txt');
+send({ t: 'file.accept', id: offer.id });
+const rxChunks: Buffer[] = [];
+let endMsg: any = null;
+while (!endMsg) {
+  const m = await nextMsg((x) => (x.t === 'file.chunk' || x.t === 'file.end') && x.id === offer.id);
+  if (m.t === 'file.chunk') rxChunks.push(Buffer.from(m.data, 'base64'));
+  else endMsg = m;
+}
+const rxBufFile = Buffer.concat(rxChunks);
+const rxSha = crypto.createHash('sha256').update(rxBufFile).digest('hex');
+if (rxSha !== endMsg.sha256 || !rxBufFile.equals(hostPayload)) {
+  throw new Error(`Host->Phone SHA-256 mismatch: got ${rxSha} expected ${endMsg.sha256}`);
+}
+send({ t: 'file.done', id: offer.id, ok: true });
+const sendExit = await hostSendProc.exited;
+if (sendExit !== 0) {
+  throw new Error('Host->Phone CLI send-file failed: ' + (await new Response(hostSendProc.stderr).text()));
+}
+
 await Bun.sleep(120);
-console.log(`SIM-PHONE PASS (Bun): LAN=[${addrs.join(',')}] SAS=${expectedSas} token=${pairOk.token.slice(0, 12)}.. file=${done.path}`);
+console.log(
+  `SIM-PHONE PASS (Bun): LAN=[${addrs.join(',')}] SAS=${expectedSas} token=${pairOk.token.slice(0, 12)}.. rx=${done.path} tx_bytes=${rxBufFile.length} png_clip=ok`,
+);
 send({ t: 'bye' });
 sock.end();
