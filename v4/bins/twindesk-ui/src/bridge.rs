@@ -1464,23 +1464,55 @@ const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK smoothness (GPU DMA-
 .page:not([hidden]) .page-body > * {
   animation: none !important;
 }
-/* Subtle fix for WebKitGTK sticky backdrop-filter clipping across full padding width */
+/* WebKitGTK 2.54 Skia drops backdrop-filter placed directly on position:sticky elements.
+ * Move the blur onto an isolated ::before layer bled across #pages padding with soft edge masks
+ * so scrolling cards blur cleanly without dark boxes or hard vertical seams. */
 .glass .page:has(.sections) .page-head {
-  background: rgba(24, 24, 28, 0.25) !important;
-  -webkit-backdrop-filter: blur(24px) saturate(140%) !important;
-  backdrop-filter: blur(24px) saturate(140%) !important;
+  background: transparent !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+  isolation: isolate;
+}
+.glass .page:has(.sections) .page-head::before {
+  content: "";
+  position: absolute;
+  inset: -8px -28px 0;
+  z-index: -1;
+  pointer-events: none;
+  background: transparent;
+  -webkit-backdrop-filter: blur(24px) saturate(140%);
+  backdrop-filter: blur(24px) saturate(140%);
+  -webkit-mask-image:
+    linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent),
+    linear-gradient(to bottom, #000 72%, transparent);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(to right, transparent, #000 28px, #000 calc(100% - 28px), transparent),
+    linear-gradient(to bottom, #000 72%, transparent);
+  mask-composite: intersect;
 }
 "#;
 
 const NATIVE_SW_CSS: &str = r#"/* Software/SHM fallback only (WEBKIT_DISABLE_DMABUF_RENDERER=1 or WEBKIT_DMABUF_RENDERER_FORCE_SHM=1).
- * Disables expensive CPU backdrop-filter readbacks & idle spinners while preserving dark palette. */
+ * Disables expensive CPU backdrop-filter readbacks & idle spinners while preserving theme palette and soft edges. */
 *, *::before, *::after {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
-.glass .page:has(.sections) .page-head,
+.glass .page:has(.sections) .page-head {
+  background: transparent !important;
+}
+.glass .page:has(.sections) .page-head::before {
+  background: linear-gradient(
+    to bottom,
+    color-mix(in srgb, var(--base, #18181c) 88%, transparent) 62%,
+    transparent
+  ) !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
+}
 .glass .updater-banner {
-  background: rgba(24, 24, 28, 0.94) !important;
+  background: color-mix(in srgb, var(--base, #18181c) 92%, transparent) !important;
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;
 }
