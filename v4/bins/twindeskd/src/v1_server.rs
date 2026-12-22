@@ -3,13 +3,13 @@
 //! Enables real Android/iOS TwinDesk smartphones and v3 desktop peers to QR-pair, SAS-pair,
 //! reconnect, sync 2-way clipboard, forward notifications, and transfer SHA-256 verified files.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ring::digest::{Context, SHA256};
@@ -29,6 +29,62 @@ use crate::DaemonState;
 const MAX_RECENT_NOTIFS: usize = 50;
 const MAX_CLIP_IMG_BYTES: usize = 10 * 1024 * 1024;
 const FILE_CHUNK_RAW: usize = 64 * 1024;
+const MAX_RX_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MIN_FREE_DISK_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UNAUTH_CONNS: usize = 32;
+
+struct SlidingLimiter {
+    window: Duration,
+    max_hits: usize,
+    hits: std::sync::Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+}
+
+impl SlidingLimiter {
+    fn new(window: Duration, max_hits: usize) -> Self {
+        Self {
+            window,
+            max_hits,
+            hits: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn allow(&self, ip: IpAddr, now: Instant) -> bool {
+        let Ok(mut map) = self.hits.lock() else {
+            return false;
+        };
+        if map.len() > 256 {
+            map.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < self.window));
+        }
+        let q = map.entry(ip).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= self.window) {
+            q.pop_front();
+        }
+        if q.len() >= self.max_hits {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
+
+fn check_file_offer_limits(offered_size: u64, free_bytes: Option<u64>) -> Result<(), &'static str> {
+    if offered_size > MAX_RX_FILE_BYTES {
+        return Err("file_too_large");
+    }
+    if let Some(free) = free_bytes
+        && free < offered_size.saturating_add(MIN_FREE_DISK_BYTES)
+    {
+        return Err("insufficient_disk_space");
+    }
+    Ok(())
+}
+
+struct UnauthGuard(Arc<AtomicUsize>);
+impl Drop for UnauthGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct PhoneFileSendReq {
     pub path: PathBuf,
@@ -111,16 +167,31 @@ pub async fn run_v1_wss_server(
         }
     };
 
+    let accept_limiter = Arc::new(SlidingLimiter::new(Duration::from_secs(10), 30));
+    let pair_limiter = Arc::new(SlidingLimiter::new(Duration::from_secs(60), 5));
+    let unauth_count = Arc::new(AtomicUsize::new(0));
+
     loop {
         tokio::select! {
             _ = shutdown.changed() => break,
             accepted = listener.accept() => {
                 match accepted {
                     Ok((tcp, peer_addr)) => {
+                        if !accept_limiter.allow(peer_addr.ip(), Instant::now()) {
+                            debug!(peer = %peer_addr, "v1 WSS connection rate-limited");
+                            continue;
+                        }
+                        if unauth_count.fetch_add(1, Ordering::Relaxed) >= MAX_UNAUTH_CONNS {
+                            unauth_count.fetch_sub(1, Ordering::Relaxed);
+                            debug!(peer = %peer_addr, "v1 WSS unauthenticated connection cap reached");
+                            continue;
+                        }
                         let st = Arc::clone(&state);
                         let cfg = Arc::clone(&tls_cfg);
+                        let plim = Arc::clone(&pair_limiter);
+                        let guard = UnauthGuard(Arc::clone(&unauth_count));
                         tokio::spawn(async move {
-                            if let Err(e) = handle_v1_client(tcp, peer_addr, cfg, st).await {
+                            if let Err(e) = handle_v1_client(tcp, peer_addr, cfg, st, plim, guard).await {
                                 if e == "EOF during TLS handshake" {
                                     debug!(peer = %peer_addr, "v1 TCP reachability probe closed");
                                 } else {
@@ -141,6 +212,8 @@ async fn handle_v1_client(
     peer_addr: SocketAddr,
     tls_cfg: Arc<ServerConfig>,
     state: Arc<DaemonState>,
+    pair_limiter: Arc<SlidingLimiter>,
+    unauth_guard: UnauthGuard,
 ) -> Result<(), String> {
     let tls = tokio::time::timeout(Duration::from_secs(10), TlsStream::accept(tcp, tls_cfg))
         .await
@@ -162,6 +235,12 @@ async fn handle_v1_client(
         let t = msg["t"].as_str().unwrap_or("");
         match t {
             "pair.start" => {
+                if !pair_limiter.allow(peer_addr.ip(), Instant::now()) {
+                    let _ = ws
+                        .send_json(&json!({"t": "error", "code": "rate_limited", "message": "too many pairing attempts"}))
+                        .await;
+                    return Err("pair.start rate limited".into());
+                }
                 handle_v1_pairing(&mut ws, peer_addr, &msg, &state).await?;
             }
             "hello" => break msg,
@@ -249,6 +328,7 @@ async fn handle_v1_client(
         addr = %peer_addr,
         "v1 WSS peer authenticated"
     );
+    drop(unauth_guard);
 
     let session_gen = state.phone_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
@@ -594,8 +674,19 @@ async fn handle_v1_client(
                     }
                     "file.offer" => {
                         if let Some(fid) = msg["id"].as_str() {
+                            let offered_size = msg["size"].as_u64().unwrap_or(0);
+                            let free = twindesk_os::available_disk_bytes(&recv_dir);
+                            if let Err(why) = check_file_offer_limits(offered_size, free) {
+                                warn!(peer = %client_id, size = offered_size, ?free, reason = why, "refusing incoming file.offer");
+                                let _ = ws.send_json(&json!({"t": "file.refuse", "id": fid, "why": why})).await;
+                                continue;
+                            }
                             let safe = sanitize_filename(msg["name"].as_str().unwrap_or("file.bin"));
                             let final_path = recv_dir.join(&safe);
+                            if final_path.parent() != Some(recv_dir.as_path()) {
+                                let _ = ws.send_json(&json!({"t": "file.refuse", "id": fid, "why": "invalid_name"})).await;
+                                continue;
+                            }
                             let part_path = recv_dir.join(format!(".{safe}.{fid}.part"));
                             let batch = msg["batch"].as_str().map(str::to_string);
                             let count = msg["count"].as_u64().unwrap_or(1).max(1) as usize;
@@ -1035,4 +1126,41 @@ async fn clear_pending(state: &Arc<DaemonState>) {
     *state.pending_pair.write().await = None;
     *state.pair_decision_tx.lock().await = None;
     state.notify_state_changed();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliding_limiter_blocks_bursts_and_recovers() {
+        let lim = SlidingLimiter::new(Duration::from_secs(10), 2);
+        let ip: IpAddr = "203.0.113.10".parse().unwrap();
+        let t0 = Instant::now();
+        assert!(lim.allow(ip, t0));
+        assert!(lim.allow(ip, t0 + Duration::from_secs(1)));
+        assert!(!lim.allow(ip, t0 + Duration::from_secs(2)));
+        assert!(lim.allow(ip, t0 + Duration::from_secs(11)));
+    }
+
+    #[test]
+    fn file_offer_guard_rejects_huge_or_low_disk_files() {
+        assert!(check_file_offer_limits(1024, Some(512 * 1024 * 1024)).is_ok());
+        assert_eq!(
+            check_file_offer_limits(MAX_RX_FILE_BYTES + 1, Some(10 * MAX_RX_FILE_BYTES)),
+            Err("file_too_large")
+        );
+        assert_eq!(
+            check_file_offer_limits(64 * 1024 * 1024, Some(100 * 1024 * 1024)),
+            Err("insufficient_disk_space")
+        );
+    }
+
+    #[test]
+    fn sanitize_filename_blocks_path_traversal() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename(".."), "received.bin");
+        assert_eq!(sanitize_filename(""), "received.bin");
+        assert_eq!(sanitize_filename("photo.png"), "photo.png");
+    }
 }

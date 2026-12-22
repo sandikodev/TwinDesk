@@ -16,38 +16,15 @@ mod tray;
 mod webview;
 
 use std::env;
-use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
-use twindesk_core::ipc::{
-    DaemonStatus, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame, encode_frame,
-};
+use twindesk_core::ipc::{DaemonStatus, IpcRequest, IpcResponse};
+use twindesk_core::local_ipc::connect_paths_blocking;
 use twindesk_core::xdg::AppPaths;
 
-fn send_ipc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
-    let mut stream = UnixStream::connect(sock)
-        .map_err(|e| format!("IPC connect {}: {e}", sock.display()))?;
-    let frame = encode_frame(req).map_err(|e| e.to_string())?;
-    stream.write_all(&frame).map_err(|e| e.to_string())?;
-    stream.flush().map_err(|e| e.to_string())?;
-
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .map_err(|e| e.to_string())?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_IPC_FRAME {
-        return Err("IPC response too large".into());
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).map_err(|e| e.to_string())?;
-    decode_frame(&body).map_err(|e| e.to_string())
-}
-
-fn fetch_status(sock: &Path) -> Result<DaemonStatus, String> {
-    match send_ipc(sock, &IpcRequest::GetStatus)? {
+fn fetch_status(paths: &AppPaths) -> Result<DaemonStatus, String> {
+    match connect_paths_blocking::<IpcResponse, _>(paths, &IpcRequest::GetStatus)? {
         IpcResponse::Status(s) => Ok(s),
         IpcResponse::Error(e) => Err(e),
         other => Err(format!("unexpected GetStatus reply: {other:?}")),
@@ -141,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => AppPaths::resolve(),
     };
     let sock = paths.control_socket();
-    let status = fetch_status(&sock)?;
+    let status = fetch_status(&paths)?;
 
     #[cfg(target_os = "linux")]
     if tray_mode {

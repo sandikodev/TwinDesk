@@ -45,9 +45,11 @@ package() {
   cp -a ../linux ../shared "$pkgdir/usr/share/twindesk/ui/"
   chmod -R a+rX,go-w "$pkgdir/usr/share/twindesk/ui"
 
-  # Declarative systemd units, Polkit policy, and udev rule (strict 0644)
+  # Declarative systemd units, D-Bus system policy/activation, Polkit policy, and udev rule (strict 0644)
   install -Dm644 packaging/systemd/twindeskd.service "$pkgdir/usr/lib/systemd/user/twindeskd.service"
   install -Dm644 packaging/systemd/twindesk-sysd.service "$pkgdir/usr/lib/systemd/system/twindesk-sysd.service"
+  install -Dm644 packaging/dbus/org.twindesk.System1.conf "$pkgdir/usr/share/dbus-1/system.d/org.twindesk.System1.conf"
+  install -Dm644 packaging/dbus/org.twindesk.System1.service "$pkgdir/usr/share/dbus-1/system-services/org.twindesk.System1.service"
   install -Dm644 packaging/polkit/org.twindesk.system.policy "$pkgdir/usr/share/polkit-1/actions/org.twindesk.system.policy"
   install -Dm644 packaging/udev/60-twindesk-uinput.rules "$pkgdir/usr/lib/udev/rules.d/60-twindesk-uinput.rules"
   install -Dm644 packaging/desktop/org.twindesk.TwinDesk.desktop "$pkgdir/usr/share/applications/org.twindesk.TwinDesk.desktop"

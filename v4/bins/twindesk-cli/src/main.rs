@@ -1,55 +1,18 @@
 // TwinDesk v4 — GPL-3.0-only, see LICENSE.
-//! Thin binary IPC CLI client (`twindesk`) for `twindeskd`.
+//! Thin cross-platform binary IPC CLI client (`twindesk`) for `twindeskd`.
 
 use std::env;
 use std::path::PathBuf;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
-use twindesk_core::ipc::{
-    IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame, encode_frame,
-};
+use twindesk_core::ipc::{IpcRequest, IpcResponse};
+use twindesk_core::local_ipc::rpc_async;
 use twindesk_core::xdg::AppPaths;
-
-async fn rpc(sock: &PathBuf, req: &IpcRequest) -> Result<IpcResponse, Box<dyn std::error::Error>> {
-    let mut stream = UnixStream::connect(sock).await?;
-    let bytes = encode_frame(req)?;
-    stream.write_all(&bytes).await?;
-    stream.flush().await?;
-
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_IPC_FRAME {
-        return Err("IPC response too large".into());
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).await?;
-    Ok(decode_frame(&body)?)
-}
 
 fn usage() -> &'static str {
     "Usage: twindesk [--root <dir>] <ping|status|peers|discover|displays|evdev|qr|pending|allow|deny|paired|forget <id>|disconnect <id|phone|*>|notifs|clip-read|clip-clear|adb-devices|adb-reverse <serial> [port]|wol <mac>|autostart [on|off]|dial <addr> <fp>|send-file <peer_id|phone> <path>|clip-send <peer_id|*> <text>|kvm-move <peer_id> <dx> <dy>|kvm-key <peer_id> <code>|kvm-capture <on|off> [edge] [resistance_px]|notify <summary> <body>|shutdown>"
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = env::args().skip(1);
-    let mut root = None;
-    let mut rest = Vec::new();
-    while let Some(a) = args.next() {
-        if a == "--root" && rest.is_empty() {
-            root = args.next().map(PathBuf::from);
-        } else {
-            rest.push(a);
-        }
-    }
-    let paths = match root {
-        Some(dir) => AppPaths::from_root(&dir),
-        None => AppPaths::resolve(),
-    };
-    let sock = paths.control_socket();
-
+fn parse_cli_request(rest: &[String]) -> Result<IpcRequest, String> {
     let req = match rest.first().map(String::as_str) {
         Some("ping") => IpcRequest::Ping,
         Some("status") | None => IpcRequest::GetStatus,
@@ -98,8 +61,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         Some("kvm-move") if rest.len() >= 4 => IpcRequest::KvmMove {
             peer_id: rest[1].clone(),
-            dx: rest[2].parse()?,
-            dy: rest[3].parse()?,
+            dx: rest[2].parse().map_err(|e| format!("bad dx: {e}"))?,
+            dy: rest[3].parse().map_err(|e| format!("bad dy: {e}"))?,
         },
         Some("kvm-key") if rest.len() >= 3 => IpcRequest::KvmKey {
             peer_id: rest[1].clone(),
@@ -117,13 +80,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             body: rest[2..].join(" "),
         },
         Some("shutdown") => IpcRequest::Shutdown,
-        _ => {
-            eprintln!("{}", usage());
-            return Err("invalid arguments".into());
-        }
+        _ => return Err("invalid arguments".into()),
     };
+    Ok(req)
+}
 
-    let resp = rpc(&sock, &req).await?;
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = env::args().skip(1);
+    let mut root = None;
+    let mut rest = Vec::new();
+    while let Some(a) = args.next() {
+        if a == "--root" && rest.is_empty() {
+            root = args.next().map(PathBuf::from);
+        } else {
+            rest.push(a);
+        }
+    }
+    let paths = match root {
+        Some(dir) => AppPaths::from_root(&dir),
+        None => AppPaths::resolve(),
+    };
+    let sock = paths.control_socket();
+
+    let req = parse_cli_request(&rest).inspect_err(|_| {
+        eprintln!("{}", usage());
+    })?;
+
+    let resp: IpcResponse = rpc_async(&sock, &req).await?;
     match resp {
         IpcResponse::Pong => println!("pong"),
         IpcResponse::Status(s) => {
@@ -136,7 +120,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  lan       : {}", s.lan_addrs.join(", "));
             }
             println!("  mode      : {:?}", s.mode);
-            println!("  kvm       : {:?} (capture={})", s.kvm_phase, if s.kvm_capture_enabled { "on" } else { "off" });
+            println!(
+                "  kvm       : {:?} (capture={})",
+                s.kvm_phase,
+                if s.kvm_capture_enabled { "on" } else { "off" }
+            );
             println!("  peers     : {}", s.peer_count);
             if let Some(p) = s.phone {
                 let bat = p.battery.map_or_else(|| "?".into(), |b| format!("{b}%"));
@@ -155,6 +143,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("  clipboard : {c}");
             }
             println!("  stack     : {}", s.stack_summary);
+            if !s.capabilities_json.is_empty() {
+                println!("  caps      : {}", s.capabilities_json);
+            }
         }
         IpcResponse::Snapshot(snap) => {
             println!(
@@ -284,9 +275,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         IpcResponse::Autostart(on) => println!("autostart: {}", if on { "on" } else { "off" }),
+        IpcResponse::PickedPaths(paths) => {
+            for p in paths {
+                println!("{p}");
+            }
+        }
         IpcResponse::Notified { id } => println!("notified id={id}"),
         IpcResponse::Ok => println!("ok"),
         IpcResponse::Error(e) => return Err(e.into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parser_handles_disconnect_kvm_and_errors() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert!(matches!(
+            parse_cli_request(&args(&[])),
+            Ok(IpcRequest::GetStatus)
+        ));
+        assert!(matches!(
+            parse_cli_request(&args(&["disconnect", "phone"])),
+            Ok(IpcRequest::DisconnectPeer { ref id }) if id == "phone"
+        ));
+        assert!(matches!(
+            parse_cli_request(&args(&["kvm-move", "p1", "12", "-5"])),
+            Ok(IpcRequest::KvmMove { dx: 12, dy: -5, .. })
+        ));
+        assert!(parse_cli_request(&args(&["unknown-cmd"])).is_err());
+    }
 }

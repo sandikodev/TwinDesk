@@ -286,6 +286,24 @@ fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), OsError> {
     unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
 }
 
+/// Returns true if the active Wayland compositor exposes `zwlr_data_control_manager_v1`.
+/// Note: wlroots (Sway, Hyprland, Niri, River, LabWC) and KDE Plasma expose this; GNOME Mutter does not.
+pub fn has_wlr_data_control() -> bool {
+    let Ok(conn) = Connection::connect_to_env() else {
+        return false;
+    };
+    let mut queue = conn.new_event_queue::<ClipState>();
+    let qh = queue.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut state = ClipState {
+        seat: None,
+        mgr: None,
+        offers: HashMap::new(),
+        selection: None,
+    };
+    queue.roundtrip(&mut state).is_ok() && state.seat.is_some() && state.mgr.is_some()
+}
+
 /// Reads current UTF-8 text clipboard natively via `zwlr_data_control_v1` (no `wl-paste`, no 120 KiB cap).
 pub fn read_wayland_clipboard_text() -> Result<Option<String>, OsError> {
     let conn =
@@ -505,6 +523,208 @@ pub fn read_wayland_clipboard_png() -> Result<Option<Vec<u8>>, OsError> {
         return Ok(None);
     }
     Ok(Some(buf))
+}
+
+struct ClipWatchState {
+    seat: Option<wl_seat::WlSeat>,
+    mgr: Option<zwlr_data_control_manager_v1::ZwlrDataControlManagerV1>,
+    offers: HashMap<
+        wayland_client::backend::ObjectId,
+        (
+            zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+            Vec<String>,
+        ),
+    >,
+    pending_selection: Option<Option<wayland_client::backend::ObjectId>>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for ClipWatchState {
+    fn event(
+        state: &mut Self,
+        reg: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            if interface == "wl_seat" && state.seat.is_none() {
+                state.seat = Some(reg.bind(name, version.min(7), qh, ()));
+            } else if interface == "zwlr_data_control_manager_v1" && state.mgr.is_none() {
+                state.mgr = Some(reg.bind(name, version.min(2), qh, ()));
+            }
+        }
+    }
+}
+
+impl Dispatch<zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, ()> for ClipWatchState {
+    fn event(
+        state: &mut Self,
+        _: &zwlr_data_control_device_v1::ZwlrDataControlDeviceV1,
+        event: zwlr_data_control_device_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                let oid = wayland_client::Proxy::id(&id);
+                state.offers.insert(oid, (id, Vec::new()));
+            }
+            zwlr_data_control_device_v1::Event::Selection { id } => {
+                state.pending_selection = Some(id.map(|o| wayland_client::Proxy::id(&o)));
+            }
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(ClipWatchState, zwlr_data_control_device_v1::ZwlrDataControlDeviceV1, [
+        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()),
+    ]);
+}
+
+impl Dispatch<zwlr_data_control_offer_v1::ZwlrDataControlOfferV1, ()> for ClipWatchState {
+    fn event(
+        state: &mut Self,
+        offer: &zwlr_data_control_offer_v1::ZwlrDataControlOfferV1,
+        event: zwlr_data_control_offer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event
+            && let Some((_, mimes)) = state.offers.get_mut(&wayland_client::Proxy::id(offer))
+        {
+            mimes.push(mime_type);
+        }
+    }
+}
+
+delegate_noop!(ClipWatchState: ignore wl_seat::WlSeat);
+delegate_noop!(ClipWatchState: ignore zwlr_data_control_manager_v1::ZwlrDataControlManagerV1);
+
+/// Event-driven Wayland clipboard watcher using `zwlr_data_control_v1` (`poll` + `read_events`).
+/// Zero 800ms busy polling when the desktop clipboard is idle.
+pub fn spawn_wayland_clipboard_watcher(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_text: impl Fn(String) + Send + 'static,
+    on_png: impl Fn(Vec<u8>) + Send + 'static,
+) -> bool {
+    if !has_wlr_data_control() {
+        return false;
+    }
+    let _ = std::thread::Builder::new()
+        .name("td4-clip-watch".into())
+        .spawn(move || {
+            use std::os::fd::AsRawFd;
+            use std::sync::atomic::Ordering;
+            let Ok(conn) = Connection::connect_to_env() else {
+                return;
+            };
+            let mut queue = conn.new_event_queue::<ClipWatchState>();
+            let qh = queue.handle();
+            let _reg = conn.display().get_registry(&qh, ());
+            let mut state = ClipWatchState {
+                seat: None,
+                mgr: None,
+                offers: HashMap::new(),
+                pending_selection: None,
+            };
+            if queue.roundtrip(&mut state).is_err() {
+                return;
+            }
+            let (Some(seat), Some(mgr)) = (state.seat.clone(), state.mgr.clone()) else {
+                return;
+            };
+            let _dev = mgr.get_data_device(&seat, &qh, ());
+            let _ = conn.flush();
+            let _ = queue.roundtrip(&mut state);
+            // Ignore initial selection so connecting a peer doesn't blast stale clipboard content.
+            state.pending_selection = None;
+            state.offers.clear();
+
+            while !stop.load(Ordering::Relaxed) {
+                let Some(guard) = queue.prepare_read() else {
+                    if queue.dispatch_pending(&mut state).is_err() {
+                        break;
+                    }
+                    continue;
+                };
+                let fd = guard.connection_fd().as_raw_fd();
+                let mut pfd = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` points to a valid stack `pollfd`.
+                let rc = unsafe { libc::poll(&mut pfd, 1, 500) };
+                if rc > 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
+                if queue.dispatch_pending(&mut state).is_err() {
+                    break;
+                }
+                if let Some(sel_opt) = state.pending_selection.take() {
+                    if let Some(sel_id) = sel_opt
+                        && let Some((offer, mimes)) = state.offers.remove(&sel_id)
+                    {
+                        let text_mime = [
+                            "text/plain;charset=utf-8",
+                            "UTF8_STRING",
+                            "text/plain",
+                            "STRING",
+                        ]
+                        .into_iter()
+                        .find(|want| mimes.iter().any(|m| m == want));
+                        if let Some(mime) = text_mime
+                            && let Ok((read_fd, write_fd)) = make_cloexec_pipe()
+                        {
+                            offer.receive(mime.to_string(), write_fd.as_fd());
+                            let _ = conn.flush();
+                            drop(write_fd);
+                            let mut buf = Vec::new();
+                            let _ = File::from(read_fd)
+                                .take((MAX_CLIP_BYTES + 1) as u64)
+                                .read_to_end(&mut buf);
+                            if !buf.is_empty() {
+                                if buf.len() > MAX_CLIP_BYTES {
+                                    buf.truncate(MAX_CLIP_BYTES);
+                                }
+                                on_text(String::from_utf8_lossy(&buf).into_owned());
+                            }
+                        } else if mimes.iter().any(|m| m == "image/png")
+                            && let Ok((read_fd, write_fd)) = make_cloexec_pipe()
+                        {
+                            const MAX_PNG: usize = 10 * 1024 * 1024;
+                            offer.receive("image/png".to_string(), write_fd.as_fd());
+                            let _ = conn.flush();
+                            drop(write_fd);
+                            let mut buf = Vec::new();
+                            let _ = File::from(read_fd)
+                                .take((MAX_PNG + 1) as u64)
+                                .read_to_end(&mut buf);
+                            if !buf.is_empty() && buf.len() <= MAX_PNG {
+                                on_png(buf);
+                            }
+                        }
+                        offer.destroy();
+                    }
+                    for (_, (old_offer, _)) in state.offers.drain() {
+                        old_offer.destroy();
+                    }
+                }
+            }
+        });
+    true
 }
 
 fn spawn_wayland_clipboard_mime_writer(payload: Vec<u8>, mimes: &[&'static str]) {

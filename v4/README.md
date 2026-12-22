@@ -6,19 +6,20 @@ Clean-slate, zero-GC Rust workspace for TwinDesk v4 — wire-compatible with Twi
 
 - `crates/twindesk-proto` — Pure protocol schemas (`v2` binary `postcard` + `v1-compat` zero-alloc `ring` in-place AEAD `tdfast` with `TYPE.PAD = 5` & `ZeroizeOnDrop`), SAS pairing math, unified KVM FSM, sub-pixel `AtomicMoveCoalescer`, and Mesh pool dedupe.
 - `crates/twindesk-net` — Unified QUIC v2 transport (`quinn` + `rustls` + `ring`, ALPN `twindesk/2` on UDP `47800`), pure-Rust TLS+RFC 6455 WSS v1 server with backpressure-safe plaintext draining for real Android/iOS smartphones, pure-Rust ADB SmartSocket client (`127.0.0.1:5037`), 102B Wake-on-LAN, `rcgen` X.509 identity with SHA-256 cert pinning, and offline-tolerant UDP discovery.
-- `crates/twindesk-core` — Unified `PeerManager` (1:1 `Exclusive` = `max_peers: 1`, `Mesh` = up to `10`), persistent `0600` `paired.json` store, text+PNG SHA-256 dedupe `ClipboardEngine`, strict XDG Base Directory paths (`0700`/`0600`), atomic config, and push-capable binary IPC (`GetSnapshot` + `Subscribe`).
-- `crates/twindesk-os` — Narrow OS adapter trait (`InputBackend`), Linux stack/compositor detection (Wayland `wl_output`/`zwlr_data_control_v1` 2-way text+PNG clipboard, X11 RandR, pure-Rust `/dev/uinput` + `twindesk-sysd` Polkit FD-passing client & RAII `EVIOCGRAB` `/dev/input/event*`, D-Bus notifications, XDG autostart), `PR_SET_DUMPABLE=0` hardening, and `SO_PEERCRED` socket UID enforcement.
-- `bins/twindeskd` — Zero-GC headless core daemon (QUIC v2 + v1 TLS/WSS smartphone server with Quiet Links `idle`, PhoneHub, live `evdev` KVM capture with emergency `Ctrl+Alt+Meta+Esc` ungrab, 2-way text+PNG clipboard, bidirectional SHA-256 file transfers, real-time `Subscribe` IPC push).
-- `bins/twindesk-cli` (`twindesk`) — Binary IPC CLI client over `$XDG_RUNTIME_DIR/twindesk/control.sock`.
-- `bins/twindesk-ui` — Native GTK3 + WebKitGTK 4.1 desktop window (`2.2 MiB`, dynamically loaded via `dlopen`) with an **in-process, 256-bit token-authenticated** loopback UI adapter (`X-TD4-Token` anti-CSRF + `Subscribe` push) hosting the original TwinDesk UI directly over `twindeskd` `0600` IPC, plus `--tray` native Freedesktop `StatusNotifierItem` over `zbus` and `--dev-http <addr>` for browser/CDP testing (zero Electron, zero Node.js, zero Chromium; `11.9 MiB` total background RAM with tray when window is closed).
-- `bins/twindesk-sysd` — Tiny Polkit-gated D-Bus helper (`org.twindesk.System1`) for `/dev/uinput` FD-passing without `/bin/sh`.
+- `crates/twindesk-core` — Unified `PeerManager` (1:1 `Exclusive` = `max_peers: 1`, `Mesh` = up to `10`), persistent `0600` `paired.json` store, text+PNG SHA-256 dedupe `ClipboardEngine`, OS-standard `AppPaths` (XDG / macOS / Windows), cross-platform `LocalIpc` (Unix socket / Windows Named Pipe), and push-capable binary IPC (`GetSnapshot` + `Subscribe`).
+- `crates/twindesk-os` — `InputBackend` & honest `OsCapabilities` matrix, cross-platform `hostname`/`lan_ipv4`/`lan_broadcast`/`open_target`/`statvfs`, Linux stack/compositor detection (Wayland `wl_output`, event-driven `zwlr_data_control_v1` text+PNG clipboard watcher, X11 RandR, pure-Rust `/dev/uinput` + `twindesk-sysd` Polkit FD-passing client, RAII `EVIOCGRAB`, D-Bus notifications & `org.freedesktop.portal.FileChooser`), `PR_SET_DUMPABLE=0`, and `SO_PEERCRED`.
+- `bins/twindeskd` — Zero-GC headless core daemon (QUIC v2 + rate-limited/disk-guarded v1 TLS/WSS smartphone server with Quiet Links `idle`, PhoneHub, live `evdev` KVM capture with emergency `Ctrl+Alt+Meta+Esc` ungrab, event-driven 2-way text+PNG clipboard, bidirectional SHA-256 file transfers, real-time `Subscribe` IPC push).
+- `bins/twindesk-cli` (`twindesk`) — Cross-platform binary IPC CLI client.
+- `bins/twindesk-ui` — Native GTK3 + WebKitGTK 4.1 desktop window (`2.2 MiB`, dynamically loaded via `dlopen`, software-composited CPU-optimized CSS) with an **in-process, 256-bit token-authenticated** loopback UI adapter (`X-TD4-Token` anti-CSRF + `Subscribe` push + auto-reconnect) hosting the original TwinDesk UI directly over `twindeskd` IPC, plus `--tray` native Freedesktop `StatusNotifierItem` over `zbus` and `--dev-http <addr>` for browser/CDP testing (zero Electron, zero Node.js, zero Chromium; `12.0 MiB` total background RAM with tray when window is closed).
+- `bins/twindesk-sysd` — Tiny Polkit-gated D-Bus helper (`org.twindesk.System1`, complete with system bus policy & D-Bus activation unit in `packaging/dbus/`) for `/dev/uinput` FD-passing without `/bin/sh`.
+- `ci/github-actions-v4.yml` — Ready-to-enable 3-OS CI matrix (`ubuntu-latest`, `macos-latest`, `windows-latest`) ensuring cross-platform cleanliness before upstream adoption.
 
-See [`BENCHMARK.md`](./BENCHMARK.md) for the fair 3-column *Before–After* measurements and [`RFC-UPSTREAM.md`](./RFC-UPSTREAM.md) for the incremental upstream adoption proposal.
+> **No-Regression Policy**: TwinDesk v3 remains the default stable track while `v4/` matures through cross-platform parity gates (see [`BENCHMARK.md`](./BENCHMARK.md) and [`RFC-UPSTREAM.md`](./RFC-UPSTREAM.md)).
 
 ## Quick Start (`./dev.sh`)
 
 ```bash
-./dev.sh test          # cargo test --workspace --locked (23 unit/integration tests)
+./dev.sh test          # cargo test --workspace --offline (32 unit/integration tests)
 ./dev.sh lint          # cargo clippy --workspace --all-targets --locked -- -D warnings
 ./dev.sh release       # stripped LTO release build (4 binaries, 10.07 MiB total)
 ./dev.sh parity        # honest v3 preload-app.js vs v4 daemon-backed IPC coverage score

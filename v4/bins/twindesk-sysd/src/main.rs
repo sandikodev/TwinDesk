@@ -50,6 +50,10 @@ async fn check_polkit(conn: &Connection, sender: &str, action_id: &str) -> Resul
     Ok(authorized)
 }
 
+fn is_allowed_action(action_id: &str) -> bool {
+    action_id == "org.twindesk.system.uinput"
+}
+
 #[interface(name = "org.twindesk.System1")]
 impl SystemService {
     /// Read-only probe: reports available privileged capabilities without elevation.
@@ -66,7 +70,11 @@ impl SystemService {
             .sender()
             .ok_or_else(|| fdo::Error::AccessDenied("missing D-Bus sender".into()))?
             .as_str();
-        let allowed = check_polkit(&self.conn, sender, "org.twindesk.system.uinput").await?;
+        let action = "org.twindesk.system.uinput";
+        if !is_allowed_action(action) {
+            return Err(fdo::Error::AccessDenied("disallowed action".into()));
+        }
+        let allowed = check_polkit(&self.conn, sender, action).await?;
         if !allowed {
             return Err(fdo::Error::AccessDenied(
                 "Polkit denied org.twindesk.system.uinput".into(),
@@ -102,4 +110,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::signal::ctrl_c().await?;
     info!("twindesk-sysd stopped");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_uinput_polkit_action_is_permitted() {
+        assert!(is_allowed_action("org.twindesk.system.uinput"));
+        assert!(!is_allowed_action("org.freedesktop.policykit.exec"));
+        assert!(!is_allowed_action(""));
+    }
 }

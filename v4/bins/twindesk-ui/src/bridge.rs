@@ -18,12 +18,10 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, broadcast, watch};
-use twindesk_core::ipc::{
-    DaemonPushEvent, DaemonSnapshot, IpcRequest, IpcResponse, MAX_IPC_FRAME, decode_frame,
-    encode_frame,
-};
+use twindesk_core::ipc::{DaemonPushEvent, DaemonSnapshot, IpcRequest, IpcResponse};
+use twindesk_core::local_ipc::{connect_async, read_framed, rpc_async, write_framed};
 use twindesk_core::xdg::AppPaths;
 use twindesk_proto::sas::hex_encode;
 
@@ -50,6 +48,8 @@ pub const BACKED_METHODS: &[&str] = &[
     "copyHistory",
     "clearHistory",
     "sendFiles",
+    "chooseSendFiles",
+    "chooseReceivedFolder",
     "openReceivedFolder",
     "notifReply",
     "deviceDo",
@@ -139,6 +139,7 @@ impl ParityTracker {
 enum SseEvent {
     State(String),
     Hub(String),
+    Daemon(String),
 }
 
 struct BridgeState {
@@ -200,25 +201,7 @@ fn extract_query_param<'a>(url_path: &'a str, key: &str) -> Option<&'a str> {
 }
 
 async fn rpc(sock: &Path, req: &IpcRequest) -> Result<IpcResponse, String> {
-    let mut stream = UnixStream::connect(sock)
-        .await
-        .map_err(|e| format!("twindeskd IPC {}: {e}", sock.display()))?;
-    let frame = encode_frame(req).map_err(|e| e.to_string())?;
-    stream.write_all(&frame).await.map_err(|e| e.to_string())?;
-    stream.flush().await.map_err(|e| e.to_string())?;
-
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| e.to_string())?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_IPC_FRAME {
-        return Err("IPC response exceeds frame limit".into());
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).await.map_err(|e| e.to_string())?;
-    decode_frame(&body).map_err(|e| e.to_string())
+    rpc_async(sock, req).await
 }
 
 fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
@@ -375,6 +358,13 @@ fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
         .and_then(|v| v.get("apps").cloned())
         .unwrap_or_else(|| json!([]));
 
+    let caps_val = serde_json::from_str::<Value>(&status.capabilities_json).unwrap_or_else(|_| json!({}));
+    let needs_clip_helper = is_wayland
+        && !caps_val
+            .get("clipboard_text")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
     json!({
         "device": {
             "id": status.device_id,
@@ -458,7 +448,7 @@ fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
         "monitor": {},
         "clipboard": {
             "on": prefs.clip_on,
-            "needsWlClipboard": false,
+            "needsWlClipboard": needs_clip_helper,
             "history": clip_hist,
         },
         "camera": { "on": false },
@@ -611,6 +601,7 @@ fn build_v3_state(snap: &DaemonSnapshot, prefs: &UiPrefs) -> Value {
             "rxKvmMoves": status.rx_kvm_moves,
             "rxKvmKeys": status.rx_kvm_keys,
             "stack": status.stack_summary,
+            "capabilities": caps_val,
         }
     })
 }
@@ -992,22 +983,46 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             }
         }
         "openReceivedFolder" => {
-            #[cfg(target_os = "linux")]
-            {
-                let dir = st
-                    .sock
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .map(|r| r.join("cache").join("received"))
-                    .unwrap_or_else(|| AppPaths::resolve().cache_dir.join("received"));
-                let _ = fs::create_dir_all(&dir);
-                match twindesk_os::linux::open_target_xdg(&dir.display().to_string()) {
-                    Ok(()) => json!({ "ok": true }),
-                    Err(e) => json!({ "ok": false, "error": e }),
-                }
+            let dir = st
+                .sock
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|r| r.join("cache").join("received"))
+                .unwrap_or_else(|| AppPaths::resolve().cache_dir.join("received"));
+            let _ = fs::create_dir_all(&dir);
+            match twindesk_os::open_target(&dir.display().to_string()) {
+                Ok(()) => json!({ "ok": true }),
+                Err(e) => json!({ "ok": false, "error": e }),
             }
-            #[cfg(not(target_os = "linux"))]
-            json!({ "ok": false })
+        }
+        "chooseSendFiles" => {
+            match rpc(
+                &st.sock,
+                &IpcRequest::PickFiles {
+                    title: "Send files".into(),
+                    multiple: true,
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::PickedPaths(paths)) => json!(paths),
+                _ => json!([]),
+            }
+        }
+        "chooseReceivedFolder" => {
+            match rpc(
+                &st.sock,
+                &IpcRequest::PickFolder {
+                    title: "Choose received folder".into(),
+                },
+            )
+            .await
+            {
+                Ok(IpcResponse::PickedPaths(paths)) => {
+                    paths.into_iter().next().map(Value::String).unwrap_or(Value::Null)
+                }
+                _ => Value::Null,
+            }
         }
         "openLink" => {
             let key = args.first().and_then(Value::as_str).unwrap_or("");
@@ -1019,19 +1034,13 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
                 s if s.starts_with("https://") || s.starts_with("http://") => s,
                 _ => "",
             };
-            #[cfg(target_os = "linux")]
             if !url.is_empty() {
-                match twindesk_os::linux::open_target_xdg(url) {
+                match twindesk_os::open_target(url) {
                     Ok(()) => json!({ "ok": true }),
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
             } else {
                 json!({ "ok": false, "error": "unknown link key" })
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                let _ = url;
-                json!({ "ok": false })
             }
         }
         "adbDevices" => match rpc(&st.sock, &IpcRequest::ListAdbDevices).await {
@@ -1415,6 +1424,28 @@ const NATIVE_CSS: &str = r#"/* TwinDesk v4 native WebKitGTK Wayland smoothness (
 }
 "#;
 
+const NATIVE_SW_CSS: &str = r#"/* Software-composited low-CPU override (active when WEBKIT_DISABLE_DMABUF_RENDERER=1)
+ * Preserves the exact dark glass colors & layout while cutting idle CPU from ~66% -> low single digits. */
+*, *::before, *::after {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+.spin,
+.ios-spin,
+.dot.good,
+.feature-art .fa-dash,
+.ios-hero .ring,
+.ios-hero .app,
+.ios-hero .tick,
+.dv-tiles.editing .dv-tile {
+  animation: none !important;
+}
+.glass .page:has(.sections) .page-head,
+.glass .updater-banner {
+  background: rgba(18, 20, 28, 0.92) !important;
+}
+"#;
+
 async fn write_http_with_cache(
     stream: &mut TcpStream,
     status: &str,
@@ -1558,12 +1589,21 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     }
 
     if method == "GET" && clean_path == "/__td4__/native.css" {
+        let sw_render = std::env::var("WEBKIT_DISABLE_DMABUF_RENDERER")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let css = if sw_render {
+            format!("{NATIVE_CSS}{NATIVE_SW_CSS}")
+        } else {
+            NATIVE_CSS.to_string()
+        };
         let _ = write_http_with_cache(
             &mut stream,
             "200 OK",
             "text/css; charset=utf-8",
             "public, max-age=3600",
-            NATIVE_CSS.as_bytes(),
+            css.as_bytes(),
         )
         .await;
         return;
@@ -1628,6 +1668,10 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
                         }
                         Ok(SseEvent::Hub(json_str)) => {
                             let msg = format!("event: hub\ndata: {json_str}\n\n");
+                            if stream.write_all(msg.as_bytes()).await.is_err() { break; }
+                        }
+                        Ok(SseEvent::Daemon(json_str)) => {
+                            let msg = format!("event: daemon\ndata: {json_str}\n\n");
                             if stream.write_all(msg.as_bytes()).await.is_err() { break; }
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -1715,56 +1759,47 @@ async fn handle_http_conn(mut stream: TcpStream, st: Arc<BridgeState>) {
     let _ = write_http(&mut stream, "404 Not Found", "text/plain", b"not found").await;
 }
 
-/// Persistent real-time `IpcRequest::Subscribe` push listener (replaces 500ms 7-RPC polling).
+/// Persistent real-time `IpcRequest::Subscribe` push listener with automatic reconnect.
 async fn run_daemon_subscriber(st: Arc<BridgeState>, mut shutdown: watch::Receiver<bool>) {
+    let mut was_offline = false;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        let Ok(mut stream) = UnixStream::connect(&st.sock).await else {
+        let Ok(mut stream) = connect_async(&st.sock).await else {
+            if !was_offline {
+                was_offline = true;
+                let _ = st
+                    .events_tx
+                    .send(SseEvent::Daemon(r#"{"online":false}"#.into()));
+            }
             tokio::select! {
                 _ = shutdown.changed() => break,
                 _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
             }
         };
-        let Ok(frame) = encode_frame(&IpcRequest::Subscribe) else {
-            break;
+        if write_framed(&mut stream, &IpcRequest::Subscribe).await.is_err() {
+            continue;
+        }
+        let Ok(_ack) = read_framed::<_, IpcResponse>(&mut stream).await else {
+            continue;
         };
-        if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
-            continue;
-        }
-        let mut ack_len = [0u8; 4];
-        if stream.read_exact(&mut ack_len).await.is_err() {
-            continue;
-        }
-        let n = u32::from_be_bytes(ack_len) as usize;
-        if n > MAX_IPC_FRAME {
-            continue;
-        }
-        let mut ack_body = vec![0u8; n];
-        if stream.read_exact(&mut ack_body).await.is_err() {
-            continue;
+        if was_offline {
+            was_offline = false;
+            let _ = st
+                .events_tx
+                .send(SseEvent::Daemon(r#"{"online":true}"#.into()));
+            if let Ok(v) = query_v3_state(&st).await {
+                let _ = st.events_tx.send(SseEvent::State(v.to_string()));
+            }
         }
 
         loop {
-            let mut len_buf = [0u8; 4];
-            tokio::select! {
+            let ev_res = tokio::select! {
                 _ = shutdown.changed() => return,
-                res = stream.read_exact(&mut len_buf) => {
-                    if res.is_err() {
-                        break;
-                    }
-                }
-            }
-            let len = u32::from_be_bytes(len_buf) as usize;
-            if len > MAX_IPC_FRAME {
-                break;
-            }
-            let mut body = vec![0u8; len];
-            if stream.read_exact(&mut body).await.is_err() {
-                break;
-            }
-            match decode_frame::<DaemonPushEvent>(&body) {
+                res = read_framed::<_, DaemonPushEvent>(&mut stream) => res,
+            };
+            match ev_res {
                 Ok(DaemonPushEvent::HubEvent(ev)) => {
                     let _ = st.events_tx.send(SseEvent::Hub(ev.json));
                 }

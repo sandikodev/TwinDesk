@@ -9,9 +9,11 @@ description = "OS-native platform adapter traits, Linux stack detection, and pro
 libc.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 twindesk-proto.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+futures-lite = "2"
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true

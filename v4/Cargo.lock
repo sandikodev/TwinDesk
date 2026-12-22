@@ -1119,6 +1119,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "tracing",
  "twindesk-proto",
  "zeroize",
@@ -1147,9 +1148,11 @@ dependencies = [
 name = "twindesk-os"
 version = "4.0.0-alpha.1"
 dependencies = [
+ "futures-lite",
  "libc",
  "serde",
  "thiserror",
+ "tokio",
  "twindesk-proto",
  "wayland-client",
  "wayland-protocols",

@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.twindesk.System1
+Exec=/usr/libexec/twindesk/twindesk-sysd
+User=root
+SystemdService=twindesk-sysd.service

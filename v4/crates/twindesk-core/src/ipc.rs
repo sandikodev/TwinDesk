@@ -159,6 +159,13 @@ pub enum IpcRequest {
         after_seq: u64,
     },
     ListNotifs,
+    PickFiles {
+        title: String,
+        multiple: bool,
+    },
+    PickFolder {
+        title: String,
+    },
     SetUiPrefs {
         json: String,
     },
@@ -239,6 +246,7 @@ pub struct DaemonStatus {
     pub rx_kvm_moves: u64,
     pub rx_kvm_keys: u64,
     pub stack_summary: String,
+    pub capabilities_json: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +284,7 @@ pub enum IpcResponse {
     ClipboardText(Option<String>),
     AdbDevices(Vec<AdbDeviceInfo>),
     Autostart(bool),
+    PickedPaths(Vec<String>),
     Notified {
         id: u32,
     },

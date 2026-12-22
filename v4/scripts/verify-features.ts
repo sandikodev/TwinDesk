@@ -385,7 +385,13 @@ try {
   await evalJs(`window.macshare.deviceDo({ do: 'ring' })`);
   await devDoP;
 
-  // 8. Bidirectional File Transfer (Phone->Host AND UI sendFiles Host->Phone)
+  // 8. Oversized file.offer guard (must be refused with `file_too_large`) + Bidirectional SHA-256 file transfer
+  sendPhone({ t: 'file.offer', id: 'huge1', name: 'too-big.bin', size: 3 * 1024 * 1024 * 1024, index: 0, count: 1, batch: 'bh' });
+  const hugeRefuse = await nextPhoneMsg((m) => m.t === 'file.refuse' && m.id === 'huge1');
+  if (hugeRefuse.why !== 'file_too_large') {
+    throw new Error(`Expected huge file.offer refused with file_too_large, got ${JSON.stringify(hugeRefuse)}`);
+  }
+
   const phoneFile = Buffer.from('Phone-to-Host file body\n'.repeat(64));
   const phoneSha = crypto.createHash('sha256').update(phoneFile).digest('hex');
   sendPhone({ t: 'file.offer', id: 'pf1', name: 'from-phone.txt', size: phoneFile.length, index: 0, count: 1, batch: 'b1' });
@@ -450,6 +456,11 @@ try {
   }
   if (httpErrors.length > 0 || jsErrors.length > 0) {
     throw new Error(`Browser errors detected: HTTP=${JSON.stringify(httpErrors)} JS=${JSON.stringify(jsErrors)}`);
+  }
+
+  const caps = finalState?._v4?.capabilities;
+  if (!caps || caps.os !== 'linux' || !caps.clipboard_mode) {
+    throw new Error(`Expected honest _v4.capabilities object, got ${JSON.stringify(caps)}`);
   }
 
   // 10. Real `disconnect()` RPC actually closes the phone WSS session & clears connected state!

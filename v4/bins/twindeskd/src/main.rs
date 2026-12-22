@@ -14,17 +14,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket, UnixListener, UnixStream};
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, RwLock, broadcast, mpsc, oneshot, watch};
 use tracing::{info, warn};
 use twindesk_core::clipboard::ClipboardEngine;
 use twindesk_core::config::Config;
 use twindesk_core::ipc::{
     AdbDeviceInfo, DaemonPushEvent, DaemonSnapshot, DaemonStatus, DiscoveredPeer, DisplayRect,
-    EvdevInfo, HubEvent, IpcRequest, IpcResponse, MAX_IPC_FRAME, NotifItem, PairedPeerInfo,
-    PendingPairInfo, PhoneInfo, decode_frame, encode_frame,
+    EvdevInfo, HubEvent, IpcRequest, IpcResponse, NotifItem, PairedPeerInfo, PendingPairInfo,
+    PhoneInfo,
 };
+use twindesk_core::local_ipc::{LocalListener, LocalStream, read_framed, write_framed};
 use twindesk_core::paired::{PairedStore, QrTicket, now_unix_ms};
 use twindesk_core::peer_manager::{ConnectedPeer, PeerManager};
 use twindesk_core::xdg::AppPaths;
@@ -59,6 +59,7 @@ pub(crate) struct DaemonState {
     pub discovery_ok: AtomicBool,
     pub discovery_error: RwLock<String>,
     pub stack_summary: String,
+    pub capabilities_json: String,
     pub peers: RwLock<PeerManager>,
     links: RwLock<HashMap<String, ActivePeerLink>>,
     pub discovered: RwLock<HashMap<String, (Beacon, IpAddr, Instant)>>,
@@ -168,6 +169,7 @@ impl DaemonState {
             rx_kvm_moves: self.rx_kvm_moves.load(Ordering::Relaxed),
             rx_kvm_keys: self.rx_kvm_keys.load(Ordering::Relaxed),
             stack_summary: self.stack_summary.clone(),
+            capabilities_json: self.capabilities_json.clone(),
         }
     }
 
@@ -297,11 +299,7 @@ fn random_device_id() -> String {
 }
 
 fn default_hostname() -> String {
-    fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "TwinDesk-Host".into())
+    twindesk_os::hostname()
 }
 
 struct CliArgs {
@@ -400,6 +398,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let v1_wss_addr = v1_listener.local_addr()?;
 
     let stack_summary = twindesk_os::detect_stack_summary().await;
+    let capabilities = twindesk_os::detect_capabilities().await;
+    let capabilities_json = serde_json::to_string(&capabilities).unwrap_or_else(|_| "{}".into());
     let peers = PeerManager::new(config.mode, config.edges.clone());
     let paired = PairedStore::load(paths.paired_file());
     let ui_prefs_json = fs::read_to_string(paths.ui_prefs_file())
@@ -460,6 +460,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         discovery_ok: AtomicBool::new(discovery_port == 0),
         discovery_error: RwLock::new(String::new()),
         stack_summary,
+        capabilities_json,
         peers: RwLock::new(peers),
         links: RwLock::new(HashMap::new()),
         discovered: RwLock::new(HashMap::new()),
@@ -513,16 +514,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let sock_path = paths.control_socket();
-    if sock_path.exists() {
-        let _ = fs::remove_file(&sock_path);
-    }
-    let ipc_listener = UnixListener::bind(&sock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
-    }
+    let ipc_listener = LocalListener::bind(&paths)?;
+    let ipc_endpoint = ipc_listener.display_endpoint();
 
     info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -531,7 +524,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         quic = %state.listen_addr,
         v1_wss = %state.v1_wss_addr,
         lan = ?twindesk_os::lan_ipv4_strings(),
-        ipc = %sock_path.display(),
+        ipc = %ipc_endpoint,
         stack = %state.stack_summary,
         "twindeskd started"
     );
@@ -576,7 +569,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 _ = ipc_shutdown_rx.changed() => break,
                 accepted = ipc_listener.accept() => {
                     match accepted {
-                        Ok((stream, _)) => {
+                        Ok(stream) => {
                             let st = Arc::clone(&ipc_state);
                             let tx = ipc_shutdown_tx.clone();
                             let sub_stop = ipc_shutdown_rx.clone();
@@ -591,6 +584,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
+        ipc_listener.cleanup();
     });
 
     // Offline-tolerant LAN UDP discovery loop (optional; port 0 disables).
@@ -658,46 +652,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Lightweight 2-way Wayland clipboard watcher: forwards new local text to connected v1/v2 peers.
-    let clip_state = Arc::clone(&state);
-    let mut clip_shutdown = shutdown_rx.clone();
-    let clip_task = tokio::spawn(async move {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (&clip_state, &mut clip_shutdown);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let mut tick = tokio::time::interval(Duration::from_millis(800));
-            loop {
-                tokio::select! {
-                    _ = clip_shutdown.changed() => break,
-                    _ = tick.tick() => {
-                        let has_active_peer = clip_state.phone.read().await.as_ref().is_some_and(|p| p.connected)
-                            || !clip_state.links.read().await.is_empty();
-                        if !has_active_peer {
-                            continue;
-                        }
-                        if let Ok(Ok(Some(text))) = tokio::task::spawn_blocking(
-                            twindesk_os::linux_wayland::read_wayland_clipboard_text,
-                        ).await
-                            && clip_state.clipboard.write().await.accept_text(text.clone())
-                        {
-                            clip_state.notify_state_changed();
-                            let _ = clip_state.clip_broadcast.send(text);
-                        } else if let Ok(Ok(Some(png))) = tokio::task::spawn_blocking(
-                            twindesk_os::linux_wayland::read_wayland_clipboard_png,
-                        ).await
-                            && clip_state.clipboard.write().await.accept_png(png.clone())
-                        {
-                            clip_state.notify_state_changed();
-                            let _ = clip_state.clip_png_broadcast.send(png);
-                        }
+    // Event-driven Wayland clipboard watcher (zero 800ms busy polling when idle).
+    let clip_stop = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "linux")]
+    let clip_watching = {
+        let rt_handle = tokio::runtime::Handle::current();
+        let rt_handle_png = rt_handle.clone();
+        let st_txt = Arc::clone(&state);
+        let st_png = Arc::clone(&state);
+        twindesk_os::linux_wayland::spawn_wayland_clipboard_watcher(
+            Arc::clone(&clip_stop),
+            move |text| {
+                let st = Arc::clone(&st_txt);
+                rt_handle.spawn(async move {
+                    if st.clipboard.write().await.accept_text(text.clone()) {
+                        st.notify_state_changed();
+                        let _ = st.clip_broadcast.send(text);
                     }
-                }
-            }
-        }
-    });
+                });
+            },
+            move |png| {
+                let st = Arc::clone(&st_png);
+                rt_handle_png.spawn(async move {
+                    if st.clipboard.write().await.accept_png(png.clone()) {
+                        st.notify_state_changed();
+                        let _ = st.clip_png_broadcast.send(png);
+                    }
+                });
+            },
+        )
+    };
+    #[cfg(target_os = "linux")]
+    if clip_watching {
+        info!("event-driven zwlr_data_control_v1 clipboard watcher active");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = &clip_stop;
 
     // Forward captured local evdev KVM events to active QUIC v2 peer.
     let kvm_state = Arc::clone(&state);
@@ -790,17 +780,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     state.kvm_capture_stop.store(true, Ordering::SeqCst);
+    clip_stop.store(true, Ordering::SeqCst);
     if let Some(tx) = state.phone_cancel.lock().await.take() {
         let _ = tx.send(());
     }
     endpoint.close(0u32.into(), b"shutdown");
     let _ = kvm_task.await;
     let _ = v1_task.await;
-    let _ = clip_task.await;
     let _ = disc_task.await;
     let _ = quic_task.await;
     let _ = ipc_task.await;
-    let _ = fs::remove_file(&sock_path);
     info!("twindeskd stopped cleanly");
     Ok(())
 }
@@ -1043,7 +1032,7 @@ async fn dial_outbound_peer(
 }
 
 async fn handle_ipc_client(
-    mut stream: UnixStream,
+    mut stream: LocalStream,
     state: Arc<DaemonState>,
     shutdown_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1057,21 +1046,11 @@ async fn handle_ipc_client(
         }
     }
 
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > MAX_IPC_FRAME {
-        return Err("IPC frame too large".into());
-    }
-    let mut body = vec![0u8; len];
-    stream.read_exact(&mut body).await?;
-    let req: IpcRequest = decode_frame(&body)?;
+    let req: IpcRequest = read_framed(&mut stream).await?;
 
     if matches!(req, IpcRequest::Subscribe) {
         let mut rx = state.push_tx.subscribe();
-        let ack = encode_frame(&IpcResponse::Ok)?;
-        stream.write_all(&ack).await?;
-        stream.flush().await?;
+        write_framed(&mut stream, &IpcResponse::Ok).await?;
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
@@ -1081,8 +1060,7 @@ async fn handle_ipc_client(
                         Err(broadcast::error::RecvError::Lagged(_)) => DaemonPushEvent::StateChanged,
                         Err(broadcast::error::RecvError::Closed) => break,
                     };
-                    let frame = encode_frame(&ev)?;
-                    if stream.write_all(&frame).await.is_err() || stream.flush().await.is_err() {
+                    if write_framed(&mut stream, &ev).await.is_err() {
                         break;
                     }
                 }
@@ -1296,6 +1274,34 @@ async fn handle_ipc_client(
             IpcResponse::HubEvents(list)
         }
         IpcRequest::ListNotifs => IpcResponse::Notifs(state.notifs.read().await.clone()),
+        IpcRequest::PickFiles { title, multiple } => {
+            #[cfg(target_os = "linux")]
+            match twindesk_os::linux_dbus::portal_pick_paths(&title, false, multiple).await {
+                Ok(list) => IpcResponse::PickedPaths(
+                    list.into_iter().map(|p| p.display().to_string()).collect(),
+                ),
+                Err(e) => IpcResponse::Error(e),
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (title, multiple);
+                IpcResponse::Error("native file chooser not implemented on this OS yet".into())
+            }
+        }
+        IpcRequest::PickFolder { title } => {
+            #[cfg(target_os = "linux")]
+            match twindesk_os::linux_dbus::portal_pick_paths(&title, true, false).await {
+                Ok(list) => IpcResponse::PickedPaths(
+                    list.into_iter().map(|p| p.display().to_string()).collect(),
+                ),
+                Err(e) => IpcResponse::Error(e),
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = title;
+                IpcResponse::Error("native folder chooser not implemented on this OS yet".into())
+            }
+        }
         IpcRequest::SetUiPrefs { json } => {
             if json.len() > 256 * 1024 {
                 IpcResponse::Error("ui prefs payload too large".into())
@@ -1575,8 +1581,6 @@ async fn handle_ipc_client(
         }
     };
 
-    let bytes = encode_frame(&resp)?;
-    stream.write_all(&bytes).await?;
-    stream.flush().await?;
+    write_framed(&mut stream, &resp).await?;
     Ok(())
 }

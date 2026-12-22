@@ -34,16 +34,16 @@ Full process-tree measurements (including `WebKitWebProcess` + `WebKitNetworkPro
 
 | Metric | v3.3.5 Electron (`/opt/TwinDesk`) | v4 Headless + Tray (Window Closed) | v4 Daemon + WebKitGTK UI Open |
 |---|---:|---:|---:|
-| **Disk Footprint** | `331 MiB` | **`10.07 MiB`** (4 binaries) | **`24.84 MiB`** (+ UI assets, links system WebKitGTK) |
-| **Processes / Threads** | `11` / `106` | **`2` / `8`** | `8` / `67` (reclaimed on window close) |
-| **Total PSS (Full Tree)** | `368.05 MiB` | **`11.92 MiB`** (**30.9× lower**) | `402.74 MiB` upper-bound (`183.9 MiB` `WebKitWebProcess`) |
-| **Total RSS (Full Tree)** | `865.08 MiB` | **`11.92 MiB`** (**72.6× lower**) | **`481.35 MiB`** (**−44.4%**) |
-| **Private Heap (`RssAnon`)** | `214.19 MiB` | **`0.90 MiB`** (**238× lower**) | **`160.49 MiB`** (**−25.1%**) |
-| **10s Idle CPU** | `38.8%` of 1 core | **`0.00%`** (`0` ctx-switches) | `66.6%` (software-composited glass CSS on Celeron) |
-| **AEAD 28B `MOVE` (seal+open)** | `143,570.2 ns/pkt` | **`540.2 ns/pkt`** (**265.8× faster**, `0` allocs) | **`540.2 ns/pkt`** |
+| **Disk Footprint** | `331 MiB` | **`10.20 MiB`** (4 binaries) | **`24.98 MiB`** (+ UI assets, links system WebKitGTK) |
+| **Processes / Threads** | `11` / `104` | **`2` / `9`** | `8` / `66` (reclaimed on window close) |
+| **Total PSS (Full Tree)** | `322.26 MiB` | **`11.99 MiB`** (**26.9× lower**) | `325.11 MiB` upper-bound (`122.9 MiB` `WebKitWebProcess`) |
+| **Total RSS (Full Tree)** | `865.27 MiB` | **`11.99 MiB`** (**72.2× lower**) | **`428.20 MiB`** (**−50.5%**) |
+| **Private Heap (`RssAnon`)** | `212.38 MiB` | **`1.00 MiB`** (**212× lower**) | **`130.44 MiB`** (**−38.6%**) |
+| **10s Idle CPU** | `1.60%` of 1 core | **`0.00%`** (`0` ctx-switches) | **`6.00%`** *(down 11.1× from `66.6%`)* |
+| **AEAD 28B `MOVE` (seal+open)** | `150,554.0 ns/pkt` | **`1,050.0 ns/pkt`** (**143.4× faster**, `0` allocs) | **`1,050.0 ns/pkt`** |
 | **Linux Shell/Privileged Subprocesses** | `25+` binaries | **`0`** (only `xdg-open` for URLs/folders) | **`0`** |
 
-> **Honest Roadmap Note**: Stage 1 (Hybrid WebKitGTK) already delivers a **30.9× background RAM reduction** (`11.9 MiB` vs `368 MiB`), **0.00% idle CPU**, **32.9× smaller binaries**, and **100% UI/UX parity** with zero Electron/Node/Chromium. The honest Column C measurement (`183.9 MiB` `WebKitWebProcess` while the window is open) also demonstrates why Stage 2 (gradually replacing HTML/WebKitGTK views with a native Rust GPU UI such as `Iced`/`Slint`/`GPUI` over the exact same `DaemonSnapshot`/`Subscribe` binary IPC) is the logical next milestone.
+> **Honest No-Regression Roadmap**: v3 remains the default stable track until cross-platform OS parity gates (Windows/macOS backends, GNOME Mutter `ext-data-control-v1`/`libei`, PipeWire screen/audio casting, and native GPU hot-views) pass. Stage 1 already cuts background RAM **26.9× PSS / 72.2× RSS** (`12.0 MiB` / `0.00%` CPU), and after disabling software-composited blur/spinners drops UI-open CPU **11.1×** (`66.6%` → `6.0%`) and PSS to parity (`325 MiB` upper-bound vs `322 MiB` Electron, half the RSS).
 
 ## 4. Incremental, Non-Disruptive Adoption Options
 
