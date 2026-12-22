@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TwinDesk
+GenericName=Cross-Device KVM & Companion
+Comment=Zero-GC native Rust desk sharing, KVM, clipboard, and smartphone companion
+Exec=/usr/bin/twindesk-ui
+Icon=computer
+Terminal=false
+Categories=Network;Utility;System;
+StartupWMClass=org.twindesk.TwinDesk
+Keywords=kvm;clipboard;phone;share;wayland;

@@ -26,7 +26,9 @@ build() {
 
 check() {
   cd "$startdir/../.."
-  cargo test --workspace --locked
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --workspace --release --locked
 }
 
 package() {
@@ -44,5 +46,6 @@ package() {
   install -Dm644 packaging/systemd/twindesk-sysd.service "$pkgdir/usr/lib/systemd/system/twindesk-sysd.service"
   install -Dm644 packaging/polkit/org.twindesk.system.policy "$pkgdir/usr/share/polkit-1/actions/org.twindesk.system.policy"
   install -Dm644 packaging/udev/60-twindesk-uinput.rules "$pkgdir/usr/lib/udev/rules.d/60-twindesk-uinput.rules"
+  install -Dm644 packaging/desktop/org.twindesk.TwinDesk.desktop "$pkgdir/usr/share/applications/org.twindesk.TwinDesk.desktop"
   install -Dm644 ../LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

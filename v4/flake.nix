@@ -25,6 +25,7 @@
               $out/lib/systemd/user \
               $out/lib/systemd/system \
               $out/share/polkit-1/actions \
+              $out/share/applications \
               $out/lib/udev/rules.d
             mv $out/bin/twindesk-sysd $out/libexec/twindesk/
             mv $out/bin/twindesk-media $out/libexec/twindesk/
@@ -32,6 +33,8 @@
               --replace-fail "/usr/bin/twindeskd" "$out/bin/twindeskd"
             substitute packaging/systemd/twindesk-sysd.service $out/lib/systemd/system/twindesk-sysd.service \
               --replace-fail "/usr/libexec/twindesk/twindesk-sysd" "$out/libexec/twindesk/twindesk-sysd"
+            substitute packaging/desktop/org.twindesk.TwinDesk.desktop $out/share/applications/org.twindesk.TwinDesk.desktop \
+              --replace-fail "/usr/bin/twindesk-ui" "$out/bin/twindesk-ui"
             install -m 644 packaging/polkit/org.twindesk.system.policy $out/share/polkit-1/actions/
             install -m 644 packaging/udev/60-twindesk-uinput.rules $out/lib/udev/rules.d/
           '';
