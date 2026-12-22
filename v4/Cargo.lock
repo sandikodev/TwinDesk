@@ -1139,6 +1139,7 @@ dependencies = [
 name = "twindesk-media"
 version = "4.0.0-alpha.1"
 dependencies = [
+ "libc",
  "serde",
  "thiserror",
  "twindesk-proto",

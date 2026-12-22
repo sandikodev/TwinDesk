@@ -4,6 +4,8 @@
 //! sandboxed `twindesk-media` child process (never linked into `twindeskd`), so media crashes
 //! cannot kill KVM, file transfers, or expose TLS keys.
 
+pub mod shm;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
