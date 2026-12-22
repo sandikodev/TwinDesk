@@ -182,6 +182,10 @@ case "$cmd" in
     cargo run --release --locked -p twindesk-proto --example bench_aead
     ;;
 
+  bench-compare)
+    "$SCRIPT_DIR/scripts/bench-compare.sh"
+    ;;
+
   verify-all)
     BUN_BIN="$(command -v bun 2>/dev/null || echo "$HOME/.bun/bin/bun")"
     [ -x "$BUN_BIN" ] || { echo "bun not found in PATH or ~/.bun/bin/bun" >&2; exit 1; }
