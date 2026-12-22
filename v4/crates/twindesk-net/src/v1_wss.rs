@@ -37,10 +37,13 @@ pub fn tls_client_config_unpinned() -> Result<Arc<ClientConfig>, String> {
     Ok(Arc::new(cfg))
 }
 
-/// Minimal async TLS stream wrapping `tokio::net::TcpStream` + `rustls::Connection`.
+/// Minimal cancel-safe async TLS stream wrapping `tokio::net::TcpStream` + `rustls::Connection`.
 pub struct TlsStream {
     tcp: TcpStream,
     conn: rustls::Connection,
+    in_overflow: Vec<u8>,
+    out_buf: Vec<u8>,
+    out_pos: usize,
 }
 
 impl TlsStream {
@@ -49,6 +52,9 @@ impl TlsStream {
         let mut s = Self {
             tcp,
             conn: rustls::Connection::Server(server),
+            in_overflow: Vec::new(),
+            out_buf: Vec::new(),
+            out_pos: 0,
         };
         s.complete_handshake().await?;
         Ok(s)
@@ -62,25 +68,39 @@ impl TlsStream {
         let mut s = Self {
             tcp,
             conn: rustls::Connection::Client(client),
+            in_overflow: Vec::new(),
+            out_buf: Vec::new(),
+            out_pos: 0,
         };
         s.complete_handshake().await?;
         Ok(s)
     }
 
+    /// Cancel-safe TLS ciphertext flush: preserves partially written bytes across `tokio::select!`.
     async fn flush_tls_out(&mut self) -> Result<(), String> {
-        let mut out = Vec::new();
-        while self.conn.wants_write() {
-            out.clear();
-            self.conn
-                .write_tls(&mut out)
-                .map_err(|e| format!("tls write_tls: {e}"))?;
-            if out.is_empty() {
+        loop {
+            while self.out_pos < self.out_buf.len() {
+                let n = self
+                    .tcp
+                    .write(&self.out_buf[self.out_pos..])
+                    .await
+                    .map_err(|e| format!("tcp write: {e}"))?;
+                if n == 0 {
+                    return Err("tcp write returned 0".into());
+                }
+                self.out_pos += n;
+            }
+            self.out_buf.clear();
+            self.out_pos = 0;
+            if !self.conn.wants_write() {
                 break;
             }
-            self.tcp
-                .write_all(&out)
-                .await
-                .map_err(|e| format!("tcp write: {e}"))?;
+            self.conn
+                .write_tls(&mut self.out_buf)
+                .map_err(|e| format!("tls write_tls: {e}"))?;
+            if self.out_buf.is_empty() {
+                break;
+            }
         }
         self.tcp
             .flush()
@@ -89,25 +109,39 @@ impl TlsStream {
     }
 
     async fn pump_tls_in(&mut self) -> Result<usize, String> {
-        let mut buf = [0u8; 16 * 1024];
-        let n = self
-            .tcp
-            .read(&mut buf)
-            .await
-            .map_err(|e| format!("tcp read: {e}"))?;
-        if n == 0 {
-            return Ok(0);
-        }
-        let mut slice = &buf[..n];
+        let mut chunk = if self.in_overflow.is_empty() {
+            let mut buf = [0u8; 16 * 1024];
+            let n = self
+                .tcp
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("tcp read: {e}"))?;
+            if n == 0 {
+                return Ok(0);
+            }
+            buf[..n].to_vec()
+        } else {
+            std::mem::take(&mut self.in_overflow)
+        };
+
+        let total = chunk.len();
+        let mut slice: &[u8] = &chunk;
         while !slice.is_empty() {
-            self.conn
+            let rd = self
+                .conn
                 .read_tls(&mut slice)
                 .map_err(|e| format!("tls read_tls: {e}"))?;
-            self.conn
-                .process_new_packets()
-                .map_err(|e| format!("tls packet: {e}"))?;
+            if rd == 0 {
+                self.in_overflow = slice.to_vec();
+                break;
+            }
+            if let Err(e) = self.conn.process_new_packets() {
+                let _ = self.flush_tls_out().await;
+                return Err(format!("tls packet: {e}"));
+            }
         }
-        Ok(n)
+        chunk.clear();
+        Ok(total)
     }
 
     async fn complete_handshake(&mut self) -> Result<(), String> {
@@ -123,13 +157,13 @@ impl TlsStream {
         self.flush_tls_out().await
     }
 
+    /// Cancel-safe plaintext read: never writes TLS records while awaiting TCP input.
     pub async fn read_some(&mut self, dst: &mut [u8]) -> Result<usize, String> {
         loop {
             match self.conn.reader().read(dst) {
                 Ok(n) if n > 0 => return Ok(n),
                 Ok(_) => return Ok(0),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.flush_tls_out().await?;
                     let n = self.pump_tls_in().await?;
                     if n == 0 {
                         return Ok(0);
@@ -142,6 +176,7 @@ impl TlsStream {
     }
 
     pub async fn write_all(&mut self, mut data: &[u8]) -> Result<(), String> {
+        self.flush_tls_out().await?;
         while !data.is_empty() {
             let n = self
                 .conn
@@ -155,10 +190,13 @@ impl TlsStream {
     }
 }
 
-/// Pure-Rust RFC 6455 WebSocket stream over `TlsStream`.
+/// Pure-Rust cancel-safe RFC 6455 WebSocket stream over `TlsStream`.
 pub struct WsStream {
     tls: TlsStream,
     buf: Vec<u8>,
+    assembled: Vec<u8>,
+    in_text: bool,
+    pending_pong: Option<Vec<u8>>,
     is_client: bool,
 }
 
@@ -203,6 +241,9 @@ impl WsStream {
         Ok(Self {
             tls,
             buf: leftover,
+            assembled: Vec::new(),
+            in_text: false,
+            pending_pong: None,
             is_client: false,
         })
     }
@@ -231,6 +272,9 @@ impl WsStream {
         Ok(Self {
             tls,
             buf: leftover,
+            assembled: Vec::new(),
+            in_text: false,
+            pending_pong: None,
             is_client: true,
         })
     }
@@ -247,17 +291,17 @@ impl WsStream {
         Ok(true)
     }
 
-    /// Reads the next complete UTF-8 WebSocket text message (handling fragmentation & Ping/Pong/Close).
+    /// Reads the next complete UTF-8 WebSocket text message (cancel-safe across `tokio::select!`).
     pub async fn recv_text(&mut self) -> Result<Option<String>, String> {
-        let mut assembled = Vec::new();
-        let mut in_text = false;
-
         loop {
             if !self.ensure_bytes(2).await? {
                 return Ok(None);
             }
             let b0 = self.buf[0];
             let b1 = self.buf[1];
+            if (b0 & 0x70) != 0 {
+                return Err("non-zero WS RSV bits".into());
+            }
             let fin = (b0 & 0x80) != 0;
             let opcode = b0 & 0x0f;
             let masked = (b1 & 0x80) != 0;
@@ -284,7 +328,7 @@ impl WsStream {
                 _ => unreachable!(),
             };
 
-            if payload_len > MAX_WS_PAYLOAD || assembled.len() + payload_len > MAX_WS_PAYLOAD {
+            if payload_len > MAX_WS_PAYLOAD || self.assembled.len() + payload_len > MAX_WS_PAYLOAD {
                 return Err("WS payload exceeds 16 MiB limit".into());
             }
 
@@ -315,35 +359,43 @@ impl WsStream {
 
             match opcode {
                 0x1 => {
-                    assembled.clear();
-                    assembled.extend_from_slice(&payload);
-                    in_text = true;
+                    self.assembled.clear();
+                    self.assembled.extend_from_slice(&payload);
+                    self.in_text = true;
                     if fin {
-                        return String::from_utf8(assembled)
+                        self.in_text = false;
+                        let out = std::mem::take(&mut self.assembled);
+                        return String::from_utf8(out)
                             .map(Some)
                             .map_err(|e| format!("invalid UTF-8 WS text: {e}"));
                     }
                 }
-                0x0 if in_text => {
-                    assembled.extend_from_slice(&payload);
+                0x0 if self.in_text => {
+                    self.assembled.extend_from_slice(&payload);
                     if fin {
-                        return String::from_utf8(assembled)
+                        self.in_text = false;
+                        let out = std::mem::take(&mut self.assembled);
+                        return String::from_utf8(out)
                             .map(Some)
                             .map_err(|e| format!("invalid UTF-8 WS text: {e}"));
                     }
                 }
-                0x8 => {
-                    let _ = self.send_frame(0x8, &[]).await;
-                    return Ok(None);
-                }
+                0x8 => return Ok(None),
                 0x9 => {
-                    let _ = self.send_frame(0xA, &payload).await;
+                    self.pending_pong = Some(payload);
                 }
                 0xA => {}
                 0x2 => return Err("binary WS frames are not permitted in v1 protocol".into()),
                 other => return Err(format!("unsupported WS opcode 0x{other:x}")),
             }
         }
+    }
+
+    pub async fn flush_pending(&mut self) -> Result<(), String> {
+        if let Some(p) = self.pending_pong.take() {
+            self.send_frame(0xA, &p).await?;
+        }
+        self.tls.flush_tls_out().await
     }
 
     async fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {

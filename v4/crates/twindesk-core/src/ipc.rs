@@ -56,6 +56,7 @@ pub struct PendingPairInfo {
     pub code: String,
     pub is_qr: bool,
     pub client_confirmed: bool,
+    pub host_allowed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +154,8 @@ pub struct DaemonStatus {
     pub listen_addr: String,
     pub v1_wss_addr: String,
     pub lan_addrs: Vec<String>,
+    pub discovery_ok: bool,
+    pub discovery_error: String,
     pub mode: SessionMode,
     pub kvm_phase: KvmPhase,
     pub peer_count: usize,

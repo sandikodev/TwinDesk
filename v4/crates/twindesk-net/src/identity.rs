@@ -35,8 +35,12 @@ pub struct NodeIdentity {
 
 impl NodeIdentity {
     pub fn generate(common_name: &str) -> Result<Self, IdentityError> {
-        let mut params = rcgen::CertificateParams::new(vec![common_name.to_string()])?;
-        params.distinguished_name.push(rcgen::DnType::CommonName, common_name);
+        let mut params = rcgen::CertificateParams::new(vec!["twindesk.local".to_string()])?;
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, common_name);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let key_pair = KeyPair::generate()?;
         let cert = params.self_signed(&key_pair)?;
         let cert_der = cert.der().to_vec();

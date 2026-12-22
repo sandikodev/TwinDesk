@@ -10,7 +10,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -204,7 +204,8 @@ pub(crate) struct DaemonState {
     pub endpoint: Endpoint,
     pub listen_addr: SocketAddr,
     pub v1_wss_addr: SocketAddr,
-    pub lan_addrs: Vec<String>,
+    pub discovery_ok: AtomicBool,
+    pub discovery_error: RwLock<String>,
     pub stack_summary: String,
     pub peers: RwLock<PeerManager>,
     links: RwLock<HashMap<String, ActivePeerLink>>,
@@ -214,6 +215,7 @@ pub(crate) struct DaemonState {
     pub pending_pair: RwLock<Option<PendingPairInfo>>,
     pub pair_decision_tx: Mutex<Option<oneshot::Sender<bool>>>,
     pub phone: RwLock<Option<PhoneInfo>>,
+    pub phone_session_gen: AtomicU64,
     pub notifs: RwLock<Vec<NotifItem>>,
     pub clipboard: RwLock<ClipboardEngine>,
     pub clip_broadcast: broadcast::Sender<String>,
@@ -227,6 +229,18 @@ pub(crate) struct DaemonState {
     rx_kvm_moves: AtomicU64,
     rx_kvm_keys: AtomicU64,
     kvm_coalescer: AtomicMoveCoalescer,
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn random_device_id() -> String {
@@ -335,7 +349,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let v1_wss_addr = v1_listener.local_addr()?;
-    let lan_addrs = twindesk_os::lan_ipv4_strings();
 
     let stack_summary = twindesk_os::detect_stack_summary().await;
     let peers = PeerManager::new(config.mode, config.edges.clone());
@@ -367,7 +380,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         endpoint: endpoint.clone(),
         listen_addr,
         v1_wss_addr,
-        lan_addrs,
+        discovery_ok: AtomicBool::new(discovery_port == 0),
+        discovery_error: RwLock::new(String::new()),
         stack_summary,
         peers: RwLock::new(peers),
         links: RwLock::new(HashMap::new()),
@@ -377,6 +391,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pending_pair: RwLock::new(None),
         pair_decision_tx: Mutex::new(None),
         phone: RwLock::new(None),
+        phone_session_gen: AtomicU64::new(0),
         notifs: RwLock::new(Vec::new()),
         clipboard: RwLock::new(ClipboardEngine::new()),
         clip_broadcast,
@@ -409,7 +424,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fp = %&state.identity.fingerprint[..16],
         quic = %state.listen_addr,
         v1_wss = %state.v1_wss_addr,
-        lan = ?state.lan_addrs,
+        lan = ?twindesk_os::lan_ipv4_strings(),
         ipc = %sock_path.display(),
         stack = %state.stack_summary,
         "twindeskd started"
@@ -478,10 +493,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if discovery_port == 0 {
             return;
         }
-        let Ok(sock) = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], discovery_port))).await
-        else {
-            info!(port = discovery_port, "UDP discovery port already in use; passive discovery skipped");
-            return;
+        let sock = match UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], discovery_port))).await {
+            Ok(s) => {
+                disc_state.discovery_ok.store(true, Ordering::Relaxed);
+                *disc_state.discovery_error.write().await = String::new();
+                s
+            }
+            Err(e) => {
+                let msg = format!("UDP port {discovery_port} in use (is TwinDesk v3 running?): {e}");
+                warn!(port = discovery_port, error = %e, "UDP discovery port busy; passive discovery skipped");
+                disc_state.discovery_ok.store(false, Ordering::Relaxed);
+                *disc_state.discovery_error.write().await = msg;
+                return;
+            }
         };
         let _ = sock.set_broadcast(true);
         let beacon = Beacon::host_v1_v2(
@@ -497,6 +521,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::select! {
                 _ = disc_shutdown.changed() => break,
                 _ = tick.tick() => {
+                    for subnet_bcast in twindesk_os::lan_broadcast_ipv4() {
+                        let _ = send_beacon(&sock, &beacon, SocketAddr::from((subnet_bcast, discovery_port))).await;
+                    }
                     let _ = send_beacon(&sock, &beacon, bcast).await;
                 }
                 res = sock.recv_from(&mut buf) => {
@@ -818,6 +845,9 @@ async fn handle_ipc_client(
             };
             let (media_running, media_pid) = state.media.lock().await.refresh_liveness();
             let phone = state.phone.read().await.clone();
+            let lan_addrs = twindesk_os::lan_ipv4_strings();
+            let discovery_ok = state.discovery_ok.load(Ordering::Relaxed);
+            let discovery_error = state.discovery_error.read().await.clone();
             IpcResponse::Status(DaemonStatus {
                 version: env!("CARGO_PKG_VERSION").into(),
                 device_id: state.config.device_id.clone(),
@@ -825,7 +855,9 @@ async fn handle_ipc_client(
                 fingerprint: state.identity.fingerprint.clone(),
                 listen_addr: state.listen_addr.to_string(),
                 v1_wss_addr: state.v1_wss_addr.to_string(),
-                lan_addrs: state.lan_addrs.clone(),
+                lan_addrs,
+                discovery_ok,
+                discovery_error,
                 mode: pm.mode(),
                 kvm_phase: pm.kvm_phase().clone(),
                 peer_count: pm.peers().len() + usize::from(phone.as_ref().is_some_and(|p| p.connected)),
@@ -924,20 +956,20 @@ async fn handle_ipc_client(
                 }
                 guard.clone().unwrap()
             };
-            let addrs: Vec<String> = if state.lan_addrs.is_empty() {
-                vec![state.v1_wss_addr.ip().to_string()]
-            } else {
-                state.lan_addrs.iter().take(4).cloned().collect()
-            };
+            let addrs: Vec<String> = twindesk_os::lan_ipv4_strings().into_iter().take(4).collect();
             let port = state.v1_wss_addr.port();
-            let url = format!(
-                "twindesk://pair?id={}&n={}&a={}&p={}&k={}",
-                state.config.device_id,
-                state.config.device_name,
-                addrs.join(","),
-                port,
-                ticket.nonce
-            );
+            let url = if addrs.is_empty() || state.v1_wss_addr.ip().is_loopback() {
+                String::new()
+            } else {
+                format!(
+                    "twindesk://pair?id={}&n={}&a={}&p={}&k={}",
+                    percent_encode(&state.config.device_id),
+                    percent_encode(&state.config.device_name),
+                    addrs.join(","),
+                    port,
+                    ticket.nonce
+                )
+            };
             IpcResponse::QrPair {
                 url,
                 until_ms: ticket.until_ms,

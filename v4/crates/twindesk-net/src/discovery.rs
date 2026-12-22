@@ -23,6 +23,8 @@ pub struct Beacon {
     #[serde(default)]
     pub role: String,
     #[serde(default)]
+    pub rc: u8,
+    #[serde(default)]
     pub quic_v2: bool,
 }
 
@@ -32,6 +34,14 @@ fn default_beacon_type() -> String {
 
 fn default_port() -> u16 {
     47800
+}
+
+pub fn wire_os_name() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "mac",
+        "windows" => "win",
+        other => other,
+    }
 }
 
 impl Beacon {
@@ -44,8 +54,9 @@ impl Beacon {
             name,
             port,
             fp,
-            os: std::env::consts::OS.into(),
+            os: wire_os_name().into(),
             role: "host".into(),
+            rc: 1,
             quic_v2: true,
         }
     }

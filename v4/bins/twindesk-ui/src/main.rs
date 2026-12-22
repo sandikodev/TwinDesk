@@ -633,6 +633,8 @@ mod tests {
             listen_addr: "127.0.0.1:47800".into(),
             v1_wss_addr: "0.0.0.0:47800".into(),
             lan_addrs: vec!["203.0.113.5".into()],
+            discovery_ok: true,
+            discovery_error: String::new(),
             mode: SessionMode::Exclusive,
             kvm_phase: KvmPhase::Home,
             peer_count: 1,

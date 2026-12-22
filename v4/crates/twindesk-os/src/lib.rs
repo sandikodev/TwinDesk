@@ -40,6 +40,17 @@ pub fn lan_ipv4_strings() -> Vec<String> {
     }
 }
 
+pub fn lan_broadcast_ipv4() -> Vec<std::net::Ipv4Addr> {
+    #[cfg(target_os = "linux")]
+    {
+        linux::list_lan_broadcast_ipv4()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 /// Drops ambient privilege acquisition (`PR_SET_NO_NEW_PRIVS=1`) in addition to `PR_SET_DUMPABLE=0`.
 /// Used by sandboxed worker binaries (`twindesk-media`, `twindesk-view`).
 pub fn harden_sandboxed_worker() {

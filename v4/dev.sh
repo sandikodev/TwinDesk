@@ -82,6 +82,10 @@ case "$cmd" in
     ROOT="/tmp/td4-dev-bridge"
     rm -rf "$ROOT"
     trap 'kill "${DPID:-}" 2>/dev/null || true; rm -rf "$ROOT"' EXIT INT TERM
+    if ss -tulnp 2>/dev/null | grep -qE ':47800\b'; then
+      echo -e "\033[33m[WARN]\033[0m Port 47800 is already held by another process (likely Electron /opt/TwinDesk/twindesk)!"
+      echo -e "       Close TwinDesk v3 first so your phone connects to Rust twindeskd on 47800/47801."
+    fi
     "$BIN/twindeskd" --root "$ROOT" --bind 0.0.0.0:47800 &
     DPID=$!
     wait_sock "$ROOT/run/control.sock"

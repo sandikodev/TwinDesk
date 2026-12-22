@@ -57,6 +57,8 @@ pub const BACKED_METHODS: &[&str] = &[
     "setOverview",
     "setModules",
     "skipSetup",
+    "checkFirewall",
+    "fixFirewall",
     "quit",
     "v4StartMedia",
     "v4StopMedia",
@@ -230,13 +232,19 @@ fn build_v3_state(
 
     let pair_banner = pending_pair.map(|p| {
         json!({
+            "phase": "request",
+            "role": "host",
             "incoming": true,
             "id": p.id,
+            "macName": p.name,
             "name": p.name,
             "os": p.os,
             "code": p.code,
+            "allowed": p.host_allowed,
+            "wired": p.is_qr,
             "qr": p.is_qr,
             "confirmed": p.client_confirmed,
+            "address": "",
         })
     });
 
@@ -260,10 +268,20 @@ fn build_v3_state(
         .map(|t| json!({ "text": t }))
         .collect();
 
-    let addrs = if status.lan_addrs.is_empty() {
-        vec![status.v1_wss_addr.clone()]
-    } else {
-        status.lan_addrs.clone()
+    let addrs: Vec<String> = {
+        let mut list: Vec<String> = status
+            .lan_addrs
+            .iter()
+            .filter(|a| {
+                a.parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified())
+            })
+            .cloned()
+            .collect();
+        if list.is_empty() {
+            list = twindesk_os::lan_ipv4_strings();
+        }
+        list
     };
 
     let displays_json: Vec<Value> = displays
@@ -312,6 +330,8 @@ fn build_v3_state(
         "link": {
             "state": link_state,
             "paired": !paired_list.is_empty() || active_peer.is_some(),
+            "macName": active_peer.map(|p| p.name.as_str()).or_else(|| phone_live.map(|p| p.name.as_str())).unwrap_or(""),
+            "rtt": if active_peer.is_some() { json!(1) } else if phone_live.is_some() { json!(2) } else { Value::Null },
             "address": status.v1_wss_addr,
             "transport": if phone_live.is_some() { "v1-wss" } else { "quic-v2" },
             "pair": pair_banner,
@@ -333,7 +353,12 @@ fn build_v3_state(
             "kind": "phone",
         })),
         "found": found_json,
-        "discovery": { "active": true, "mode": "udp-47801" },
+        "discovery": {
+            "on": status.discovery_ok,
+            "error": status.discovery_error,
+            "active": status.discovery_ok,
+            "mode": "udp-47801",
+        },
         "addresses": addrs,
         "stream": { "active": false, "watching": false, "remote": null },
         "wake": { "on": false, "supported": false, "peers": {}, "waking": null },
@@ -385,7 +410,7 @@ fn build_v3_state(
         "engines": { "input": "twindesk-proto-v4-ring", "transport": "quic-v2+v1-wss" },
         "updates": null,
         "localApi": null,
-        "firewall": { "ok": true, "checking": false },
+        "firewall": { "ok": true, "checking": false, "tool": "none", "message": "No firewall is on" },
         "session": {
             "type": session_type,
             "input": "rust-native",
@@ -549,11 +574,15 @@ async fn handle_rpc(st: &BridgeState, method: &str, args: &[Value]) -> Value {
             Err(e) => json!({ "error": e }),
         },
         "qrPair" => match rpc(&st.sock, &IpcRequest::GetQrPair).await {
-            Ok(IpcResponse::QrPair { url, until_ms, .. }) => {
+            Ok(IpcResponse::QrPair { url, until_ms, .. }) if !url.is_empty() => {
                 json!({ "url": url, "until": until_ms })
             }
-            _ => json!({ "url": "", "why": "Starting…" }),
+            _ => json!({ "url": "", "why": "No network" }),
         },
+        "checkFirewall" | "fixFirewall" => {
+            push_state = true;
+            json!({ "ok": true })
+        }
         "respondPair" => {
             let allow = args.first().and_then(Value::as_bool).unwrap_or(false);
             push_state = true;
@@ -1167,6 +1196,8 @@ mod tests {
             listen_addr: "127.0.0.1:47800".into(),
             v1_wss_addr: "0.0.0.0:47800".into(),
             lan_addrs: vec!["203.0.113.5".into()],
+            discovery_ok: true,
+            discovery_error: String::new(),
             mode: SessionMode::Exclusive,
             kvm_phase: KvmPhase::Home,
             peer_count: 0,

@@ -117,8 +117,96 @@ pub fn current_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Enumerates active non-loopback, non-link-local IPv4 LAN addresses via `getifaddrs` (zero `ip`/`ifconfig`).
+fn default_route_iface() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let iface = cols.next()?;
+        let dest = cols.next()?;
+        if dest == "00000000" {
+            return Some(iface.to_string());
+        }
+    }
+    None
+}
+
+fn is_virtual_iface(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "docker", "br-", "veth", "virbr", "tun", "tap", "wg", "tailscale", "zt", "vmnet",
+        "vboxnet", "lxc", "lxd", "podman", "cni", "flannel", "lo",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn is_tailscale_ip(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+/// Enumerates active, running, non-loopback IPv4 LAN addresses via `getifaddrs` (zero `ip`/`ifconfig`).
+/// Ranks default-route & physical Ethernet/Wi-Fi first, excludes container/bridge virtual NICs,
+/// and places Tailscale `100.64.0.0/10` last as an optional fallback.
 pub fn list_lan_ipv4() -> Vec<std::net::Ipv4Addr> {
+    use std::ffi::CStr;
+    use std::net::Ipv4Addr;
+
+    let def_if = default_route_iface();
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` allocates a linked list freed with `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 || addrs.is_null() {
+        return Vec::new();
+    }
+    let mut ranked: Vec<(u8, Ipv4Addr)> = Vec::new();
+    let mut cur = addrs;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node from `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        let flags = ifa.ifa_flags as i32;
+        let up = (flags & libc::IFF_UP) != 0;
+        let running = (flags & libc::IFF_RUNNING) != 0;
+        let loopback = (flags & libc::IFF_LOOPBACK) != 0;
+        if up && running && !loopback && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+            // SAFETY: `ifa_addr` and `ifa_name` are non-null.
+            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name).to_string_lossy() };
+            if family == libc::AF_INET {
+                // SAFETY: `family == AF_INET` guarantees `sockaddr_in`.
+                let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+                    let rank = if is_tailscale_ip(ip) {
+                        Some(9)
+                    } else if is_virtual_iface(&name) {
+                        None
+                    } else if def_if.as_deref() == Some(name.as_ref()) {
+                        Some(0)
+                    } else if name.starts_with("en") || name.starts_with("eth") {
+                        Some(1)
+                    } else if name.starts_with("wl") {
+                        Some(2)
+                    } else {
+                        Some(3)
+                    };
+                    if let Some(r) = rank
+                        && !ranked.iter().any(|(_, existing)| *existing == ip)
+                    {
+                        ranked.push((r, ip));
+                    }
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: Matches successful `getifaddrs`.
+    unsafe { libc::freeifaddrs(addrs) };
+
+    ranked.sort_by_key(|(r, ip)| (*r, ip.octets()));
+    ranked.into_iter().map(|(_, ip)| ip).collect()
+}
+
+/// Computes directed IPv4 subnet broadcast addresses (`ip | !netmask`) for all running physical NICs.
+pub fn list_lan_broadcast_ipv4() -> Vec<std::net::Ipv4Addr> {
+    use std::ffi::CStr;
     use std::net::Ipv4Addr;
 
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -131,17 +219,32 @@ pub fn list_lan_ipv4() -> Vec<std::net::Ipv4Addr> {
     while !cur.is_null() {
         // SAFETY: `cur` is a valid node from `getifaddrs`.
         let ifa = unsafe { &*cur };
-        let up = (ifa.ifa_flags as i32 & libc::IFF_UP) != 0;
-        let loopback = (ifa.ifa_flags as i32 & libc::IFF_LOOPBACK) != 0;
-        if up && !loopback && !ifa.ifa_addr.is_null() {
-            // SAFETY: `ifa_addr` is non-null.
+        let flags = ifa.ifa_flags as i32;
+        let ok_flags = (flags & libc::IFF_UP) != 0
+            && (flags & libc::IFF_RUNNING) != 0
+            && (flags & libc::IFF_LOOPBACK) == 0;
+        if ok_flags
+            && !ifa.ifa_addr.is_null()
+            && !ifa.ifa_netmask.is_null()
+            && !ifa.ifa_name.is_null()
+        {
+            // SAFETY: Non-null pointers checked above.
             let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
-            if family == libc::AF_INET {
-                // SAFETY: `family == AF_INET` guarantees `sockaddr_in`.
-                let sin = unsafe { &*(ifa.ifa_addr.cast::<libc::sockaddr_in>()) };
-                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() && !out.contains(&ip) {
-                    out.push(ip);
+            let name = unsafe { CStr::from_ptr(ifa.ifa_name).to_string_lossy() };
+            if family == libc::AF_INET && !is_virtual_iface(&name) {
+                // SAFETY: `family == AF_INET`.
+                let ip_u32 = u32::from_be(unsafe {
+                    (*(ifa.ifa_addr.cast::<libc::sockaddr_in>())).sin_addr.s_addr
+                });
+                let mask_u32 = u32::from_be(unsafe {
+                    (*(ifa.ifa_netmask.cast::<libc::sockaddr_in>())).sin_addr.s_addr
+                });
+                let ip = Ipv4Addr::from(ip_u32);
+                if !ip.is_loopback() && !ip.is_link_local() && !is_tailscale_ip(ip) {
+                    let bcast = Ipv4Addr::from(ip_u32 | !mask_u32);
+                    if !out.contains(&bcast) {
+                        out.push(bcast);
+                    }
                 }
             }
         }
@@ -149,19 +252,5 @@ pub fn list_lan_ipv4() -> Vec<std::net::Ipv4Addr> {
     }
     // SAFETY: Matches successful `getifaddrs`.
     unsafe { libc::freeifaddrs(addrs) };
-
-    // Prioritize private RFC 1918 LAN addresses (192.168/16, 10/8, 172.16/12) first.
-    out.sort_by_key(|ip| {
-        let o = ip.octets();
-        if o[0] == 192 && o[1] == 168 {
-            0
-        } else if o[0] == 10 {
-            1
-        } else if o[0] == 172 && (16..=31).contains(&o[1]) {
-            2
-        } else {
-            3
-        }
-    });
     out
 }

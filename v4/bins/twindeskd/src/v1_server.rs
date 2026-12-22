@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ring::digest::{Context, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -20,6 +20,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{info, warn};
 use twindesk_core::ipc::{NotifItem, PendingPairInfo, PhoneInfo};
 use twindesk_core::paired::now_unix_ms;
+use twindesk_net::discovery::wire_os_name;
 use twindesk_net::v1_wss::{ServerConfig, TlsStream, WsStream, b64_decode, tls_server_config};
 use twindesk_proto::sas::{commit_of, hex_encode, sas_code};
 
@@ -32,6 +33,12 @@ fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     rng.fill(&mut buf).expect("CSPRNG");
     hex_encode(&buf)
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn sanitize_filename(name: &str) -> String {
@@ -64,6 +71,12 @@ struct InFlightFile {
     hasher: Context,
     expected_seq: u64,
     batch: Option<String>,
+}
+
+struct BatchTrack {
+    total: usize,
+    done: usize,
+    all_ok: bool,
 }
 
 pub async fn run_v1_wss_server(
@@ -121,17 +134,18 @@ async fn handle_v1_client(
         else {
             return Ok(());
         };
+        ws.flush_pending().await?;
         let msg: Value = serde_json::from_str(&raw).map_err(|e| format!("bad JSON: {e}"))?;
         let t = msg["t"].as_str().unwrap_or("");
         match t {
             "pair.start" => {
                 handle_v1_pairing(&mut ws, peer_addr, &msg, &state).await?;
-                // After pair.ok, TwinDesk clients immediately send `hello` on the same socket.
             }
             "hello" => break msg,
             "ping" => {
                 ws.send_json(&json!({"t": "pong", "ts": msg["ts"]})).await?;
             }
+            "bye" => return Ok(()),
             _ => {
                 let _ = ws
                     .send_json(&json!({"t": "error", "code": "bad_message", "message": "expected pair.start or hello"}))
@@ -140,6 +154,25 @@ async fn handle_v1_client(
             }
         }
     };
+
+    if hello_msg["v"].as_u64() != Some(1) {
+        let _ = ws
+            .send_json(&json!({"t": "error", "code": "version_mismatch", "message": "unsupported protocol version"}))
+            .await;
+        return Err("hello version_mismatch".into());
+    }
+    let is_rc = hello_msg["rc"].as_u64() == Some(1);
+    if !is_rc
+        && hello_msg
+            .get("resume")
+            .and_then(Value::as_str)
+            .is_some_and(|r| !r.is_empty())
+    {
+        let _ = ws
+            .send_json(&json!({"t": "error", "code": "bad_message", "message": "resume not active"}))
+            .await;
+        return Err("unsupported socket resume".into());
+    }
 
     // Phase 2: Verify token & send `welcome`.
     let client_id = hello_msg["id"]
@@ -168,15 +201,19 @@ async fn handle_v1_client(
     let is_phone = matches!(client_os.as_str(), "android" | "ios");
     let resume_key = random_hex(16);
     let lan_port = state.v1_wss_addr.port();
+    let live_lan: Vec<String> = twindesk_os::lan_ipv4_strings()
+        .into_iter()
+        .filter(|ip| !ip.starts_with("100."))
+        .collect();
 
     ws.send_json(&json!({
         "t": "welcome",
         "v": 1,
         "macId": state.config.device_id,
         "macName": state.config.device_name,
-        "os": std::env::consts::OS,
+        "os": wire_os_name(),
         "resume": resume_key,
-        "lan": state.lan_addrs,
+        "lan": live_lan,
         "lanPort": lan_port,
         "rc": 1,
     }))
@@ -190,6 +227,7 @@ async fn handle_v1_client(
         "v1 WSS peer authenticated"
     );
 
+    let session_gen = state.phone_session_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if is_phone {
         *state.phone.write().await = Some(PhoneInfo {
             id: client_id.clone(),
@@ -203,7 +241,7 @@ async fn handle_v1_client(
         });
     }
 
-    // Enable 2-way clipboard, notifications, and file sync immediately (crucial for freshly paired phones!).
+    // Enable 2-way clipboard, notifications, and file sync immediately (honest policies only!).
     ws.send_json(&json!({
         "t": "pair.sync",
         "all": {
@@ -213,22 +251,30 @@ async fn handle_v1_client(
         }
     }))
     .await?;
-    ws.send_json(&json!({"t": "clip.policy", "accept": true, "images": true, "queue": true}))
+    ws.send_json(&json!({"t": "clip.policy", "accept": true, "images": false, "queue": false}))
         .await?;
-    ws.send_json(&json!({"t": "notif.policy", "accept": true, "rich": true}))
+    ws.send_json(&json!({"t": "notif.policy", "accept": true, "rich": false}))
         .await?;
     send_host_dev_state(&mut ws).await?;
 
-    // Phase 3: Active v1 session loop (ping/pong, phone.info, dev.state, 2-way clip, notifs, files).
+    // Phase 3: Cancel-safe active v1 session loop (real `last_rx` watchdog, batch tracking).
     let mut clip_rx = state.clip_broadcast.subscribe();
     let mut ping_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_rx = Instant::now();
     let mut in_flight: HashMap<String, InFlightFile> = HashMap::new();
+    let mut batches: HashMap<String, BatchTrack> = HashMap::new();
     let recv_dir = state.paths.cache_dir.join("received");
     let _ = fs::create_dir_all(&recv_dir);
 
     let result = loop {
         tokio::select! {
             _ = ping_tick.tick() => {
+                if last_rx.elapsed() > Duration::from_secs(12) {
+                    break Err("v1 peer ping timeout".into());
+                }
+                if let Err(e) = ws.flush_pending().await {
+                    break Err(e);
+                }
                 if let Err(e) = ws.send_json(&json!({"t": "ping", "ts": now_unix_ms()})).await {
                     break Err(e);
                 }
@@ -240,13 +286,14 @@ async fn handle_v1_client(
                     break Err(e);
                 }
             }
-            frame = tokio::time::timeout(Duration::from_secs(12), ws.recv_text()) => {
+            frame = ws.recv_text() => {
                 let raw = match frame {
-                    Ok(Ok(Some(s))) => s,
-                    Ok(Ok(None)) => break Ok(()),
-                    Ok(Err(e)) => break Err(e),
-                    Err(_) => break Err("v1 peer ping timeout".into()),
+                    Ok(Some(s)) => s,
+                    Ok(None) => break Ok(()),
+                    Err(e) => break Err(e),
                 };
+                last_rx = Instant::now();
+                let _ = ws.flush_pending().await;
                 let Ok(msg) = serde_json::from_str::<Value>(&raw) else { continue };
                 match msg["t"].as_str().unwrap_or("") {
                     "ping" => {
@@ -323,6 +370,15 @@ async fn handle_v1_client(
                             let safe = sanitize_filename(msg["name"].as_str().unwrap_or("file.bin"));
                             let final_path = recv_dir.join(&safe);
                             let part_path = recv_dir.join(format!(".{safe}.{fid}.part"));
+                            let batch = msg["batch"].as_str().map(str::to_string);
+                            let count = msg["count"].as_u64().unwrap_or(1).max(1) as usize;
+                            if let Some(ref b) = batch {
+                                batches.entry(b.clone()).or_insert(BatchTrack {
+                                    total: count,
+                                    done: 0,
+                                    all_ok: true,
+                                });
+                            }
                             match File::create(&part_path) {
                                 Ok(file) => {
                                     in_flight.insert(
@@ -334,7 +390,7 @@ async fn handle_v1_client(
                                             file,
                                             hasher: Context::new(&SHA256),
                                             expected_seq: 0,
-                                            batch: msg["batch"].as_str().map(str::to_string),
+                                            batch,
                                         },
                                     );
                                     let _ = ws.send_json(&json!({"t": "file.accept", "id": fid})).await;
@@ -366,7 +422,8 @@ async fn handle_v1_client(
                             let actual = hex_encode(entry.hasher.finish().as_ref());
                             let expected = msg["sha256"].as_str().unwrap_or("");
                             let sha_ok = expected.is_empty() || expected.eq_ignore_ascii_case(&actual);
-                            if sha_ok && fs::rename(&entry.part_path, &entry.final_path).is_ok() {
+                            let file_ok = sha_ok && fs::rename(&entry.part_path, &entry.final_path).is_ok();
+                            if file_ok {
                                 state.received_files.fetch_add(1, Ordering::Relaxed);
                                 info!(peer = %client_id, file = %entry.name, "v1 file received and verified");
                                 let _ = ws
@@ -377,22 +434,31 @@ async fn handle_v1_client(
                                         "path": entry.final_path.display().to_string()
                                     }))
                                     .await;
-                                if let Some(batch) = entry.batch {
-                                    let _ = ws
-                                        .send_json(&json!({
-                                            "t": "files.done",
-                                            "batch": batch,
-                                            "ok": true,
-                                            "where": recv_dir.display().to_string(),
-                                            "files": 1
-                                        }))
-                                        .await;
-                                }
                             } else {
                                 let _ = fs::remove_file(&entry.part_path);
                                 let _ = ws
                                     .send_json(&json!({"t": "file.done", "id": fid, "ok": false, "error": "sha256_mismatch"}))
                                     .await;
+                            }
+                            if let Some(batch) = entry.batch
+                                && let Some(tr) = batches.get_mut(&batch)
+                            {
+                                tr.done += 1;
+                                tr.all_ok &= file_ok;
+                                if tr.done >= tr.total {
+                                    let done_count = tr.done;
+                                    let all_ok = tr.all_ok;
+                                    batches.remove(&batch);
+                                    let _ = ws
+                                        .send_json(&json!({
+                                            "t": "files.done",
+                                            "batch": batch,
+                                            "ok": all_ok,
+                                            "where": recv_dir.display().to_string(),
+                                            "files": done_count
+                                        }))
+                                        .await;
+                                }
                             }
                         }
                     }
@@ -410,7 +476,8 @@ async fn handle_v1_client(
         }
     };
 
-    if is_phone {
+    // Only clear connected state if no newer session replaced us!
+    if is_phone && state.phone_session_gen.load(Ordering::SeqCst) == session_gen {
         let mut ph = state.phone.write().await;
         if let Some(ref mut p) = *ph
             && p.id == client_id
@@ -446,6 +513,19 @@ async fn handle_v1_pairing(
     start_msg: &Value,
     state: &Arc<DaemonState>,
 ) -> Result<(), String> {
+    if start_msg["v"].as_u64() != Some(1) {
+        let _ = ws
+            .send_json(&json!({"t": "error", "code": "version_mismatch", "message": "unsupported protocol version"}))
+            .await;
+        return Err("pair.start version_mismatch".into());
+    }
+    if state.pending_pair.read().await.is_some() {
+        let _ = ws
+            .send_json(&json!({"t": "error", "code": "busy", "message": "Another pairing is in progress"}))
+            .await;
+        return Err("pairing busy".into());
+    }
+
     let client_id = start_msg["id"]
         .as_str()
         .ok_or("missing pair.start id")?
@@ -459,6 +539,12 @@ async fn handle_v1_pairing(
         .as_str()
         .ok_or("missing pair.start commit")?
         .to_string();
+    if !is_lower_hex(&commit, 64) {
+        let _ = ws
+            .send_json(&json!({"t": "error", "code": "bad_message", "message": "invalid commit"}))
+            .await;
+        return Err("invalid pair.start commit".into());
+    }
     let wired = start_msg["wired"].as_str().unwrap_or("");
 
     let is_qr = {
@@ -472,7 +558,7 @@ async fn handle_v1_pairing(
     ws.send_json(&json!({
         "t": "pair.nonce",
         "nonce": nm,
-        "os": std::env::consts::OS
+        "os": wire_os_name()
     }))
     .await?;
 
@@ -487,7 +573,7 @@ async fn handle_v1_pairing(
         return Err("expected pair.reveal".into());
     }
     let nw = reveal["nonce"].as_str().ok_or("missing pair.reveal nonce")?;
-    if nw.len() != 32 || commit_of(nw).as_deref() != Some(commit.as_str()) {
+    if !is_lower_hex(nw, 32) || commit_of(nw).as_deref() != Some(commit.as_str()) {
         let _ = ws
             .send_json(&json!({"t": "error", "code": "bad_message", "message": "commit mismatch"}))
             .await;
@@ -506,6 +592,7 @@ async fn handle_v1_pairing(
             code: code.clone(),
             is_qr,
             client_confirmed: false,
+            host_allowed: false,
         });
         *state.pair_decision_tx.lock().await = Some(tx);
     }
@@ -525,11 +612,16 @@ async fn handle_v1_pairing(
                 return Err("pair_timeout".into());
             }
             dec = &mut rx, if host_allowed.is_none() => {
-                host_allowed = Some(dec.unwrap_or(false));
+                let allowed = dec.unwrap_or(false);
+                host_allowed = Some(allowed);
+                if allowed && let Some(ref mut p) = *state.pending_pair.write().await {
+                    p.host_allowed = true;
+                }
             }
-            frame = ws.recv_text(), if !client_confirmed => {
+            frame = ws.recv_text() => {
                 match frame? {
                     Some(raw) => {
+                        let _ = ws.flush_pending().await;
                         let v: Value = serde_json::from_str(&raw).unwrap_or_default();
                         match v["t"].as_str().unwrap_or("") {
                             "pair.confirm" => {
@@ -538,7 +630,7 @@ async fn handle_v1_pairing(
                                     p.client_confirmed = true;
                                 }
                             }
-                            "pair.cancel" => {
+                            "pair.cancel" | "bye" => {
                                 clear_pending(state).await;
                                 return Err("client cancelled pairing".into());
                             }
@@ -586,7 +678,7 @@ async fn handle_v1_pairing(
         "token": token,
         "macId": state.config.device_id,
         "macName": state.config.device_name,
-        "os": std::env::consts::OS,
+        "os": wire_os_name(),
     }))
     .await?;
 
